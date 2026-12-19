@@ -7,3 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Pictures in Rust: PNG, JPEG (zune-jpeg), GIF, WebP, BMP, TIFF.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "rayon"] }
+png = "0.18"
+md-5 = "0.11"
+
+[dev-dependencies]
+tempfile.workspace = true

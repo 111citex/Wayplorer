@@ -248,6 +248,10 @@ pub struct Explorer {
     path_listed: Option<PathBuf>,
     /// Names to select again once a folder listed again is in.
     keep_selected: Vec<std::ffi::OsString>,
+    /// Thumbnails: made, being made, or failed; those waiting; how many are being made.
+    thumbs: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    thumb_queue: std::collections::VecDeque<(PathBuf, wayplorer_thumbs::Size)>,
+    thumbs_making: usize,
     _spaces: Task<()>,
     /// The video in the preview, while one is selected: its file, and its player and controls.
     preview_video: Option<(PathBuf, Entity<VideoControls>)>,
@@ -326,6 +330,9 @@ impl Explorer {
             _watching: Task::ready(()),
             path_listed: None,
             keep_selected: Vec::new(),
+            thumbs: Default::default(),
+            thumb_queue: Default::default(),
+            thumbs_making: 0,
             _spaces: Task::ready(()),
             preview_video: None,
             _address_events: address_events,
@@ -400,6 +407,10 @@ impl Explorer {
         if !same_folder {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.keep_selected.clear();
+            self.thumb_queue.clear();
+            if self.thumbs.len() > 4_000 {
+                self.thumbs.clear();
+            }
             self.watch = FolderWatch::new(&path).ok();
             self.path_listed = Some(path);
             self._watching = cx.spawn(async move |this, cx| {
@@ -2216,6 +2227,54 @@ impl Explorer {
         }
     }
 
+    // --- Thumbnails ---
+
+    /// The thumbnail of `path` for `pixels` on screen, if it's made; else it's asked for, and
+    /// the file's icon shows meanwhile.
+    fn thumb_for(&mut self, path: PathBuf, pixels: f32, cx: &mut Context<Self>) -> Option<PathBuf> {
+        if let Some(known) = self.thumbs.get(&path) {
+            return known.clone();
+        }
+        let size = wayplorer_thumbs::Size::for_pixels(pixels);
+        // Kept already, and still matching: no need to wait.
+        if let Some(kept) = wayplorer_thumbs::cached(&path, size) {
+            self.thumbs.insert(path, Some(kept.clone()));
+            return Some(kept);
+        }
+        self.thumbs.insert(path.clone(), None);
+        if !wayplorer_thumbs::failed_before(&path) {
+            self.thumb_queue.push_back((path, size));
+            self.make_thumbs(cx);
+        }
+        None
+    }
+
+    /// Makes waiting thumbnails, a few at a time, off the window's thread.
+    fn make_thumbs(&mut self, cx: &mut Context<Self>) {
+        const AT_ONCE: usize = 4;
+        while self.thumbs_making < AT_ONCE {
+            let Some((path, size)) = self.thumb_queue.pop_front() else {
+                return;
+            };
+            self.thumbs_making += 1;
+            cx.spawn(async move |this, cx| {
+                let source = path.clone();
+                let made = cx
+                    .background_executor()
+                    .spawn(async move { wayplorer_thumbs::thumbnail(&source, size).ok() })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.thumbs_making -= 1;
+                    this.thumbs.insert(path, made);
+                    this.make_thumbs(cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
     // --- Drawing: the items ---
 
     /// The Details view's column titles. Clicking one sorts by it; the thin lines between
@@ -2517,7 +2576,8 @@ impl Explorer {
         uniform_list(
             "lines",
             lines,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                let pixels = size.icon * window.scale_factor();
                 range
                     .map(|line| {
                         let first = line * per_line;
@@ -2529,6 +2589,16 @@ impl Explorer {
                             .h(px(size.height + 4.))
                             .children((first..last).map(|row| {
                                 let at = this.rows[row];
+                                // From Medium icons up, pictures show their thumbnails.
+                                let thumb = if preview {
+                                    let entry = &this.entries[at as usize];
+                                    (!entry.is_folder()
+                                        && wayplorer_thumbs::can_thumbnail(&entry.name))
+                                    .then(|| this.path.join(&entry.name))
+                                } else {
+                                    None
+                                }
+                                .and_then(|path| this.thumb_for(path, pixels, cx));
                                 let entry = &this.entries[at as usize];
                                 let folder = entry.is_folder();
                                 let selected = this.selected.contains(&at);
@@ -2586,9 +2656,7 @@ impl Explorer {
                                     })
                                     .child(
                                         // From Medium icons up, pictures show themselves.
-                                        match (preview && !folder && is_picture(&entry.name))
-                                            .then(|| this.path.join(&entry.name))
-                                        {
+                                        match thumb {
                                             Some(path) => img(path)
                                                 .flex_none()
                                                 .size(px(size.icon))

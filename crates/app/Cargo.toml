@@ -10,6 +10,7 @@ publish.workspace = true
 # Without waykit's own font (Onest): Wayplorer uses the system's SF Pro.
 waykit = { workspace = true, default-features = false, features = ["video", "global-shortcuts"] }
 wayplorer-fs.workspace = true
+wayplorer-thumbs.workspace = true
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
