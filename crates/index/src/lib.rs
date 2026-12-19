@@ -97,7 +97,8 @@ impl Index {
                 .filter(|found| keep(found))
                 .collect()
         } else {
-            self.search(query, usize::MAX)
+            // Enough to fill `most` once some are left out, without taking every match.
+            self.search(query, most.saturating_mul(4).max(most + 1_000))
                 .into_par_iter()
                 .filter(|found| keep(found))
                 .collect()
