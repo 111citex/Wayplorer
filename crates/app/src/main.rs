@@ -21,6 +21,7 @@ use waykit::{
 };
 
 fn main() {
+    keep_crashes();
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     // Started by D-Bus for "Show in folder": no window until it's asked for one.
     let service = arguments.iter().any(|argument| argument == "--service");
@@ -236,4 +237,24 @@ fn open_picker(pick: portal::Pick, cx: &mut App) {
         },
     )
     .ok();
+}
+
+/// Writes every crash, with where it happened, to `~/.cache/wayplorer/crash.log` (as well as
+/// the terminal): started from a launcher, there's no terminal to read it in.
+fn keep_crashes() {
+    let file = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
+        .map(|cache| cache.join("wayplorer/crash.log"));
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        eprintln!("{info}\n{backtrace}");
+        if let Some(file) = &file {
+            use std::io::Write as _;
+            std::fs::create_dir_all(file.parent().unwrap_or(file)).ok();
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+                writeln!(log, "{}  {info}\n{backtrace}\n", jiff::Zoned::now()).ok();
+            }
+        }
+    }));
 }

@@ -93,6 +93,8 @@ pub struct DesktopApp {
     pub id: String,
     pub name: String,
     exec: String,
+    /// Its icon's name in the icon theme, or a path.
+    pub icon: Option<String>,
 }
 
 impl DesktopApp {
@@ -154,6 +156,7 @@ fn apps() -> &'static (Vec<DesktopApp>, HashMap<String, Vec<usize>>) {
                 let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
                 let mut in_entry = false;
                 let (mut name, mut exec, mut types, mut hidden) = (None, None, None, false);
+                let mut icon = None;
                 for line in text.lines() {
                     let line = line.trim();
                     if line.starts_with('[') {
@@ -165,6 +168,8 @@ fn apps() -> &'static (Vec<DesktopApp>, HashMap<String, Vec<usize>>) {
                     }
                     if let Some(value) = line.strip_prefix("Name=") {
                         name.get_or_insert(value.to_string());
+                    } else if let Some(value) = line.strip_prefix("Icon=") {
+                        icon = Some(value.to_string());
                     } else if let Some(value) = line.strip_prefix("Exec=") {
                         exec = Some(value.to_string());
                     } else if let Some(value) = line.strip_prefix("MimeType=") {
@@ -180,7 +185,7 @@ fn apps() -> &'static (Vec<DesktopApp>, HashMap<String, Vec<usize>>) {
                     continue;
                 }
                 let at = apps.len();
-                apps.push(DesktopApp { id, name, exec });
+                apps.push(DesktopApp { id, name, exec, icon });
                 for kind in types.split(';').filter(|kind| !kind.is_empty()) {
                     by_mime.entry(kind.to_string()).or_default().push(at);
                 }
@@ -215,6 +220,93 @@ fn default_for(kind: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The icon theme in use, as GTK's settings name it.
+fn icon_theme() -> String {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")));
+    ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(config.as_ref()?.join(file)).ok())
+        .find_map(|text| {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix("gtk-icon-theme-name="))
+                .map(|name| name.trim().trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "hicolor".to_string())
+}
+
+/// Where icon themes are: the user's, then each data folder's, then pixmaps.
+fn icon_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(home) = std::env::home_dir() {
+        folders.push(home.join(".icons"));
+    }
+    folders.extend(data_dirs().into_iter().map(|dir| dir.join("icons")));
+    folders
+}
+
+/// The file for an app's `icon`: itself if it's a path, else found in the icon theme in use,
+/// the themes it inherits from, then hicolor and pixmaps; big and scalable ones first.
+pub fn icon_path(icon: &str) -> Option<PathBuf> {
+    use std::sync::Mutex;
+    static FOUND: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let found = FOUND.get_or_init(Default::default);
+    if let Some(known) = found.lock().ok()?.get(icon) {
+        return known.clone();
+    }
+    let path = if icon.starts_with('/') {
+        Some(PathBuf::from(icon)).filter(|path| path.exists())
+    } else {
+        find_icon(icon)
+    };
+    found.lock().ok()?.insert(icon.to_string(), path.clone());
+    path
+}
+
+fn find_icon(icon: &str) -> Option<PathBuf> {
+    // Where themes keep apps' icons, in the two layouts there are, biggest first.
+    const PLACES: [&str; 12] = [
+        "apps/scalable", "scalable/apps", "512x512/apps", "256x256/apps", "128x128/apps",
+        "96x96/apps", "64x64/apps", "48x48/apps", "apps/64", "apps/48", "apps/32", "32x32/apps",
+    ];
+    let folders = icon_folders();
+    let mut themes = vec![icon_theme()];
+    let mut at = 0;
+    while at < themes.len() && at < 8 {
+        let theme = themes[at].clone();
+        for folder in &folders {
+            let root = folder.join(&theme);
+            for place in PLACES {
+                for extension in ["svg", "png"] {
+                    let file = root.join(place).join(format!("{icon}.{extension}"));
+                    if file.exists() {
+                        return Some(file);
+                    }
+                }
+            }
+            // The themes this one inherits from come after it.
+            if let Ok(index) = std::fs::read_to_string(root.join("index.theme"))
+                && let Some(inherits) = index.lines().find_map(|line| line.strip_prefix("Inherits="))
+            {
+                for parent in inherits.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+                    if !themes.iter().any(|known| known == parent) {
+                        themes.push(parent.to_string());
+                    }
+                }
+            }
+        }
+        if at + 1 == themes.len() && !themes.iter().any(|known| known == "hicolor") {
+            themes.push("hicolor".to_string());
+        }
+        at += 1;
+    }
+    ["svg", "png", "xpm"]
+        .iter()
+        .map(|extension| PathBuf::from(format!("/usr/share/pixmaps/{icon}.{extension}")))
+        .find(|file| file.exists())
 }
 
 /// Every app that says it opens some kind of file, by name.
@@ -281,12 +373,22 @@ mod tests {
         assert_eq!(mime_of("noextension"), None);
     }
 
+    /// Finds some apps' icons in this machine's theme, for a look.
+    #[test]
+    #[ignore]
+    fn icons_are_found() {
+        for app in all_apps().into_iter().take(15) {
+            println!("{}: {:?}", app.name, app.icon.as_deref().and_then(icon_path));
+        }
+    }
+
     #[test]
     fn exec_lines_are_filled() {
         let app = DesktopApp {
             id: "echo.desktop".into(),
             name: "Echo".into(),
             exec: "true --open %F --icon %i".into(),
+            icon: None,
         };
         assert!(app.launch(&[PathBuf::from("/tmp/a b")]).is_ok());
     }

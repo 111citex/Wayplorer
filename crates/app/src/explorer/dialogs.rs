@@ -292,7 +292,16 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let (fitting, every) = cx
                 .background_executor()
-                .spawn(async move { (wayplorer_mime::apps_for(&name), wayplorer_mime::all_apps()) })
+                .spawn(async move {
+                    let (fitting, every) = (wayplorer_mime::apps_for(&name), wayplorer_mime::all_apps());
+                    // Their icons found now, so drawing them never waits on the disk.
+                    for app in fitting.iter().chain(&every) {
+                        if let Some(icon) = &app.icon {
+                            wayplorer_mime::icon_path(icon);
+                        }
+                    }
+                    (fitting, every)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 let chosen = fitting.first().map(|app| app.id.clone());
@@ -660,6 +669,11 @@ impl Explorer {
                         .cursor_pointer()
                         .when(picked, |this| this.bg(accent).text_color(on_accent))
                         .when(!picked, |this| this.hover_style(move |style| style.bg(hover)))
+                        .gap_2()
+                        .child(match app.icon.as_deref().and_then(wayplorer_mime::icon_path) {
+                            Some(icon) => img(icon).flex_none().size(px(20.)).into_any_element(),
+                            None => div().flex_none().size(px(20.)).into_any_element(),
+                        })
                         .child(div().truncate().child(app.name.clone()))
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             if let Some(Dialog::OpenWith { chosen, .. }) = &mut this.dialog {
