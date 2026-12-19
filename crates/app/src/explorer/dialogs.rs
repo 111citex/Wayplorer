@@ -33,6 +33,17 @@ pub(super) enum Dialog {
         /// Asked once already: now whether to erase everything.
         sure: bool,
     },
+    OpenWith {
+        path: PathBuf,
+        /// The apps for its type, the default first; every app.
+        fitting: Vec<wayplorer_mime::DesktopApp>,
+        every: Vec<wayplorer_mime::DesktopApp>,
+        show_every: bool,
+        /// The one picked, by its id.
+        chosen: Option<String>,
+        /// Make it the default for this type too.
+        always: bool,
+    },
     Compress {
         paths: Vec<PathBuf>,
         name: Entity<TextArea>,
@@ -269,6 +280,42 @@ impl Explorer {
             field.select_range(0, name.len(), cx);
         });
         self.dialog = Some(Dialog::Format { volume, kind: 0, label, advanced: false, zero: false, sure: false });
+        cx.notify();
+    }
+
+    /// Asks which app opens the selected file, its apps listed first, every app a switch
+    /// away, and whether it's always to open files like it. The apps are read off the
+    /// window's thread.
+    pub(super) fn ask_open_with(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_paths().pop() else { return };
+        let name = display_name(&path).into_owned();
+        cx.spawn(async move |this, cx| {
+            let (fitting, every) = cx
+                .background_executor()
+                .spawn(async move { (wayplorer_mime::apps_for(&name), wayplorer_mime::all_apps()) })
+                .await;
+            this.update(cx, |this, cx| {
+                let chosen = fitting.first().map(|app| app.id.clone());
+                let show_every = fitting.is_empty();
+                this.dialog = Some(Dialog::OpenWith { path, fitting, every, show_every, chosen, always: false });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_with_now(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::OpenWith { path, fitting, every, chosen, always, .. }) = self.dialog.take() else { return };
+        let Some(app) = fitting.iter().chain(&every).find(|app| Some(&app.id) == chosen.as_ref()).cloned() else {
+            return;
+        };
+        if always && let Err(error) = wayplorer_mime::set_default(&display_name(&path), &app.id) {
+            self.message = Some(format!("Couldn't make {} the default: {error}", app.name).into());
+        }
+        if let Err(error) = app.launch(std::slice::from_ref(&path)) {
+            self.message = Some(format!("Couldn't open it with {}: {error}", app.name).into());
+        }
         cx.notify();
     }
 
@@ -589,6 +636,104 @@ impl Explorer {
                             cx.notify();
                         }),
                     ))
+                    .button(cancel)
+            }
+            Dialog::OpenWith { path, fitting, every, show_every, chosen, always } => {
+                let theme = cx.theme();
+                let (secondary, accent, on_accent, hover) =
+                    (theme.secondary_label, theme.accent, theme.on_accent, theme.control_hover);
+                let shown: Vec<wayplorer_mime::DesktopApp> =
+                    if *show_every { every.clone() } else { fitting.clone() };
+                let name = display_name(path).into_owned();
+                let extension = name.rsplit_once('.').map(|(_, extension)| format!(".{extension}"));
+                let rows = div().flex().flex_col().gap_0p5().children(shown.into_iter().enumerate().map(|(at, app)| {
+                    let picked = chosen.as_deref() == Some(app.id.as_str());
+                    let id = app.id.clone();
+                    div()
+                        .id(("open-with", at))
+                        .flex()
+                        .items_center()
+                        .h(px(30.))
+                        .px_2()
+                        .rounded(px(6.))
+                        .rounded_smoothing(1.)
+                        .cursor_pointer()
+                        .when(picked, |this| this.bg(accent).text_color(on_accent))
+                        .when(!picked, |this| this.hover_style(move |style| style.bg(hover)))
+                        .child(div().truncate().child(app.name.clone()))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if let Some(Dialog::OpenWith { chosen, .. }) = &mut this.dialog {
+                                *chosen = Some(id.clone());
+                            }
+                            // A double click opens with it at once.
+                            if event.click_count() >= 2 {
+                                this.open_with_now(cx);
+                            }
+                            cx.notify();
+                        }))
+                }));
+                let toggle_row = |id: &'static str, label: String, on: bool, set: fn(&mut Dialog, bool)| {
+                    let this = this.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .text_size(px(12.))
+                        .child(label)
+                        .child(Toggle::new(id, on).size(ButtonSize::Mini).on_change(move |on, _, cx| {
+                            this.update(cx, |this, cx| {
+                                if let Some(dialog) = &mut this.dialog {
+                                    set(dialog, on);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        }))
+                };
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .relative()
+                            .group("open-with-bar")
+                            .child(
+                                div()
+                                    .id("open-with-scroll")
+                                    .max_h(px((self.viewport_height * 0.75 - 230.).max(140.)))
+                                    .overflow_y_scroll()
+                                    .smooth_scroll()
+                                    .track_scroll(&self.popover_scroll)
+                                    .child(rows),
+                            )
+                            .child(super::hover_bar("open-with-bar", &self.popover_scroll, cx)),
+                    )
+                    .child(toggle_row("open-with-every", "Show every app".into(), *show_every, |dialog, on| {
+                        if let Dialog::OpenWith { show_every, .. } = dialog {
+                            *show_every = on;
+                        }
+                    }))
+                    .when_some(extension, |this, extension| {
+                        this.child(toggle_row(
+                            "open-with-always",
+                            format!("Always open {extension} files with it"),
+                            *always,
+                            |dialog, on| {
+                                if let Dialog::OpenWith { always, .. } = dialog {
+                                    *always = on;
+                                }
+                            },
+                        ))
+                    })
+                    .when(fitting.is_empty() && !*show_every, |this| {
+                        this.child(div().text_size(px(12.)).text_color(secondary).child("No app says it opens these."))
+                    });
+                Alert::new("open-with", format!("Open “{name}” With"))
+                    .width(340.)
+                    .content(content)
+                    .button(AlertButton::new("Open", AlertRole::Main, act(|this, _, cx| this.open_with_now(cx))))
                     .button(cancel)
             }
             Dialog::Compress { paths, name, password, pack, squeeze, advanced } => {

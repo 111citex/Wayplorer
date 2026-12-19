@@ -402,6 +402,9 @@ impl Explorer {
                         }));
                     }
                 }
+                if single.is_some_and(|entry| !entry.is_folder()) {
+                    items.push(item("Open With…", |this, _, cx| this.ask_open_with(cx)));
+                }
                 if single.is_some_and(|entry| !entry.is_folder() && crate::archive::can_list(&entry.name)) {
                     items.push(item("Extract…", |this, _, cx| this.ask_extract(cx)));
                 }

@@ -217,6 +217,26 @@ fn default_for(kind: &str) -> Option<String> {
     None
 }
 
+/// Every app that says it opens some kind of file, by name.
+pub fn all_apps() -> Vec<DesktopApp> {
+    let (all, _) = apps();
+    let mut all = all.clone();
+    all.sort_by_key(|app| app.name.to_lowercase());
+    all.dedup_by(|a, b| a.id == b.id);
+    all
+}
+
+/// Makes `app` (its desktop file's id) the default for files like `name`, with `xdg-mime`.
+pub fn set_default(name: &str, app: &str) -> std::io::Result<()> {
+    let kind = mime_of(name).ok_or_else(|| std::io::Error::other("its type isn't known"))?;
+    let status = std::process::Command::new("xdg-mime").args(["default", app, kind]).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("xdg-mime couldn't set it"))
+    }
+}
+
 /// The apps that open a file called `name`, its default first.
 pub fn apps_for(name: &str) -> Vec<DesktopApp> {
     let Some(kind) = mime_of(name) else {
