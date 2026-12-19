@@ -3,12 +3,14 @@
 //!
 //! Nothing here touches the UI, so all of it is tested without a window.
 
+mod actions;
 mod listing;
 mod open;
 mod path;
 mod places;
 mod sort;
 
+pub use actions::{free_name, move_to_trash, new_folder, open_terminal, rename};
 pub use listing::{Entry, Kind, ListEvent, Listing, Meta, RealFs, Source, list};
 pub use open::open_with_default_app;
 pub use places::{Drive, Place, Space, drives, space, user_folders};

@@ -246,6 +246,10 @@ pub struct Settings {
     pub preview_style: PreviewStyle,
     /// What the files do when the window is too narrow for them.
     pub fit: Fit,
+    /// Folders pinned to the sidebar.
+    pub pinned: Vec<PathBuf>,
+    /// The terminal "Open Terminal Here" runs, if not the system's.
+    pub terminal: Option<String>,
     /// For folders without their own.
     pub default_view: FolderView,
     /// By path.
@@ -265,6 +269,8 @@ impl Default for Settings {
             preview_width: 320.,
             preview_style: PreviewStyle::default(),
             fit: Fit::default(),
+            pinned: Vec::new(),
+            terminal: None,
             default_view: FolderView::default(),
             folders: BTreeMap::new(),
         }

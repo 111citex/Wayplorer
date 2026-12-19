@@ -1,0 +1,303 @@
+//! The right-click menu, and what it does: open, open in a new tab, a terminal here, copy the
+//! path, rename, a new folder, the Trash, and pinning folders to the sidebar.
+
+use super::*;
+use waykit::{ClipboardItem, Point, Pixels};
+use wayplorer_fs::{move_to_trash, new_folder, open_terminal, rename};
+
+/// What was right-clicked.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MenuTarget {
+    /// The selected items (the one clicked is selected first), or the folder's empty space.
+    Files,
+    /// A place in the sidebar, and whether it's one the user pinned.
+    Place(PathBuf, bool),
+}
+
+impl Explorer {
+    /// Opens the menu at `at`, for `target`. Right-clicking an item selects it, unless it's
+    /// already among the selected ones; right-clicking empty space clears the selection.
+    pub(super) fn open_menu(
+        &mut self,
+        at: Point<Pixels>,
+        item: Option<u32>,
+        target: MenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if target == MenuTarget::Files {
+            match item {
+                Some(item) if !self.selected.contains(&item) => self.select_only(item),
+                Some(_) => {}
+                None => {
+                    self.selected.clear();
+                    self.cursor = None;
+                }
+            }
+        }
+        self.menu = Some((at, target));
+        cx.notify();
+    }
+
+    pub(super) fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// The selected entries' full paths.
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected
+            .iter()
+            .map(|&at| self.path.join(&self.entries[at as usize].name))
+            .collect()
+    }
+
+    pub(super) fn terminal_here(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = open_terminal(&folder, self.settings.terminal.as_deref()) {
+            self.message = Some(format!("Couldn't open a terminal: {error}").into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let text = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Moves the selection to the Trash, then lists the folder again.
+    pub(super) fn trash_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let failed: Vec<String> = paths
+            .iter()
+            .filter_map(|path| {
+                move_to_trash(path).err().map(|error| {
+                    format!("{}: {error}", display_name(path))
+                })
+            })
+            .collect();
+        self.refresh(window, cx);
+        if let Some(first) = failed.first() {
+            self.message = Some(
+                if failed.len() == 1 {
+                    format!("Couldn't move it to the Trash. {first}")
+                } else {
+                    format!("{} couldn't go to the Trash. {first}", failed.len())
+                }
+                .into(),
+            );
+        }
+    }
+
+    /// Makes a new folder here, and starts renaming it once it's listed.
+    pub(super) fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match new_folder(&self.path) {
+            Ok(name) => {
+                self.refresh(window, cx);
+                self.reselect = Some(name.clone());
+                self.pending_rename = Some(name);
+            }
+            Err(error) => {
+                self.message = Some(format!("Couldn't make a folder here: {error}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Puts a text field over the entry's name; Enter renames it, Escape leaves it.
+    pub(super) fn start_rename(&mut self, at: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.entries[at as usize].name.to_string_lossy().into_owned();
+        let field = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Small));
+        field.update(cx, |field, cx| {
+            field.set_text(&name, cx);
+            field.focus(window, cx);
+        });
+        let events = cx.subscribe_in(&field, window, move |this, _, event, window, cx| {
+            if let TextAreaEvent::Submitted(text) = event {
+                this.finish_rename(at, text.to_string(), window, cx);
+            }
+        });
+        self.renaming = Some((at, field, events));
+        cx.notify();
+    }
+
+    fn finish_rename(&mut self, at: u32, to: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        window.focus(&self.focus, cx);
+        let Some(entry) = self.entries.get(at as usize) else {
+            return;
+        };
+        let from = entry.name.clone();
+        let to = std::ffi::OsString::from(to.trim());
+        match rename(&self.path, &from, &to) {
+            Ok(()) if from != to => {
+                self.refresh(window, cx);
+                self.reselect = Some(to);
+            }
+            Ok(()) => cx.notify(),
+            Err(error) => {
+                self.message = Some(format!("Couldn't rename it: {error}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_pinned(&mut self, folder: PathBuf, pinned: bool, cx: &mut Context<Self>) {
+        self.settings.pinned.retain(|kept| *kept != folder);
+        if pinned {
+            self.settings.pinned.push(folder);
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// The menu, where it was asked for.
+    pub(super) fn menu_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (at, target) = self.menu.clone()?;
+        let this = cx.entity().downgrade();
+        let item = |label: &str, action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let this = this.clone();
+            MenuItem::new(label.to_string(), move |window, cx| {
+                this.update(cx, |this, cx| {
+                    this.menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+        };
+        let mut items: Vec<MenuItem> = Vec::new();
+        match &target {
+            MenuTarget::Place(path, pinned) => {
+                let (open, tab, terminal, copy) =
+                    (path.clone(), path.clone(), path.clone(), path.clone());
+                let place_item = |label: &str, run: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
+                    let this = this.clone();
+                    let run: std::rc::Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> = run.into();
+                    MenuItem::new(label.to_string(), move |window, cx| {
+                        let run = run.clone();
+                        this.update(cx, |this, cx| {
+                            this.menu = None;
+                            run(this, window, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                };
+                items.push(place_item("Open", Box::new(move |this, window, cx| this.go(open.clone(), window, cx))));
+                items.push(place_item("Open in New Tab", Box::new(move |this, window, cx| this.new_tab(tab.clone(), true, window, cx))));
+                items.push(place_item("Open Terminal Here", Box::new(move |this, _, cx| this.terminal_here(terminal.clone(), cx))));
+                items.push(place_item("Copy Path", Box::new(move |this, _, cx| this.copy_paths(vec![copy.clone()], cx))));
+                if *pinned {
+                    let unpin = path.clone();
+                    items.push(place_item("Unpin from Sidebar", Box::new(move |this, _, cx| this.set_pinned(unpin.clone(), false, cx))));
+                }
+            }
+            MenuTarget::Files if self.selected.is_empty() => {
+                items.push(item("New Folder", |this, window, cx| this.make_folder(window, cx)));
+                items.push(item("Open Terminal Here", |this, _, cx| {
+                    this.terminal_here(this.path.clone(), cx)
+                }));
+                items.push(item("Copy Path", |this, _, cx| {
+                    this.copy_paths(vec![this.path.clone()], cx)
+                }));
+                items.push(
+                    item(
+                        if self.settings.show_hidden {
+                            "Hide Hidden Files"
+                        } else {
+                            "Show Hidden Files"
+                        },
+                        |this, _, cx| this.set_show_hidden(!this.settings.show_hidden, cx),
+                    ),
+                );
+                items.push(item("Refresh", |this, window, cx| this.refresh(window, cx)));
+            }
+            MenuTarget::Files => {
+                let single = self.only_selected();
+                let single_folder = single.filter(|entry| entry.is_folder()).is_some();
+                items.push(item("Open", |this, window, cx| {
+                    if let Some(&at) = this.selected.first() {
+                        this.open(at, window, cx);
+                    }
+                }));
+                if single_folder {
+                    items.push(item("Open in New Tab", |this, window, cx| {
+                        if let Some(path) = this.selected_paths().pop() {
+                            this.new_tab(path, true, window, cx);
+                        }
+                    }));
+                }
+                items.push(item("Open Terminal Here", |this, _, cx| {
+                    let folder = this
+                        .only_selected()
+                        .filter(|entry| entry.is_folder())
+                        .map(|entry| this.path.join(&entry.name))
+                        .unwrap_or_else(|| this.path.clone());
+                    this.terminal_here(folder, cx)
+                }));
+                items.push(item("Copy Path", |this, _, cx| {
+                    let paths = this.selected_paths();
+                    this.copy_paths(paths, cx)
+                }));
+                if single.is_some() {
+                    items.push(item("Rename", |this, window, cx| {
+                        if let Some(&at) = this.selected.first() {
+                            this.start_rename(at, window, cx);
+                        }
+                    }));
+                }
+                if single_folder {
+                    let path = self.selected_paths().pop().unwrap_or_default();
+                    let pinned = self.settings.pinned.contains(&path);
+                    items.push(item(
+                        if pinned {
+                            "Unpin from Sidebar"
+                        } else {
+                            "Pin to Sidebar"
+                        },
+                        |this, _, cx| {
+                            if let Some(path) = this.selected_paths().pop() {
+                                let pin = !this.settings.pinned.contains(&path);
+                                this.set_pinned(path, pin, cx);
+                            }
+                        },
+                    ));
+                }
+                items.push(item("Move to Trash", |this, window, cx| {
+                    this.trash_selected(window, cx)
+                }));
+            }
+        }
+        let close = {
+            let this = this.clone();
+            move |_: &mut Window, cx: &mut App| {
+                this.update(cx, |this, cx| this.close_menu(cx)).ok();
+            }
+        };
+        Some(
+            div()
+                .absolute()
+                .left(at.x)
+                .top(at.y - px(8.))
+                .child(
+                    Menu::new("context-menu")
+                        .placement(MenuPlacement::Below)
+                        .align(MenuAlign::Start)
+                        .items(items)
+                        .on_dismiss(close),
+                ),
+        )
+    }
+}

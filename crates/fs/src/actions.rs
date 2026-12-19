@@ -1,0 +1,270 @@
+//! Things done to files and folders: a terminal in a folder, new folders, renaming, and the
+//! Trash, the freedesktop one other file managers share.
+
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+/// Terminals tried when neither `xdg-terminal-exec` nor `$TERMINAL` is there.
+const TERMINALS: &[&str] = &[
+    "ghostty",
+    "kitty",
+    "foot",
+    "alacritty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "xterm",
+];
+
+/// Opens the user's terminal in `folder`: `xdg-terminal-exec` if it's there, else
+/// `$TERMINAL`, else the first terminal found. Every terminal starts its shell in the folder
+/// it's started in, so nothing else needs saying.
+pub fn open_terminal(folder: &Path, configured: Option<&str>) -> io::Result<()> {
+    let mut tried: Vec<String> = Vec::new();
+    if let Some(configured) = configured.filter(|command| !command.trim().is_empty()) {
+        tried.push(configured.to_string());
+    }
+    tried.push("xdg-terminal-exec".into());
+    if let Ok(terminal) = std::env::var("TERMINAL") {
+        tried.push(terminal);
+    }
+    tried.extend(TERMINALS.iter().map(|terminal| terminal.to_string()));
+    for command in tried {
+        let mut parts = command.split_whitespace();
+        let Some(program) = parts.next() else { continue };
+        let spawned = Command::new(program)
+            .args(parts)
+            .current_dir(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = spawned {
+            std::thread::spawn(move || {
+                child.wait().ok();
+            });
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, "no terminal was found"))
+}
+
+/// `name` in `folder`, or `name 2`, `name 3`… the first that's free. The number goes before
+/// the extension: `notes 2.txt`.
+pub fn free_name(folder: &Path, name: &OsStr) -> OsString {
+    if !folder.join(name).exists() {
+        return name.to_owned();
+    }
+    let bytes = name.as_bytes();
+    let (stem, extension) = match bytes.iter().rposition(|byte| *byte == b'.') {
+        Some(dot) if dot > 0 => (&bytes[..dot], &bytes[dot..]),
+        _ => (bytes, &b""[..]),
+    };
+    (2u32..)
+        .map(|n| {
+            let mut candidate = stem.to_vec();
+            candidate.extend_from_slice(format!(" {n}").as_bytes());
+            candidate.extend_from_slice(extension);
+            <OsString as std::os::unix::ffi::OsStringExt>::from_vec(candidate)
+        })
+        .find(|candidate: &OsString| !folder.join(candidate).exists())
+        .expect("some number is free")
+}
+
+/// Makes a folder called `New Folder` (or `New Folder 2`…) in `folder`, and gives its name.
+pub fn new_folder(folder: &Path) -> io::Result<OsString> {
+    let name = free_name(folder, OsStr::new("New Folder"));
+    std::fs::create_dir(folder.join(&name))?;
+    Ok(name)
+}
+
+/// Renames `name` in `folder` to `to`, refusing to replace what's already there, and names
+/// with a slash or that are empty.
+pub fn rename(folder: &Path, name: &OsStr, to: &OsStr) -> io::Result<()> {
+    if to.is_empty() || to.as_bytes().contains(&b'/') || to == "." || to == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a name can't be empty or have a / in it",
+        ));
+    }
+    if name == to {
+        return Ok(());
+    }
+    let target = folder.join(to);
+    // Changing only the case of a name is allowed even where the file system ignores case.
+    if target.symlink_metadata().is_ok() && !name.eq_ignore_ascii_case(to) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "something with that name is already here",
+        ));
+    }
+    std::fs::rename(folder.join(name), target)
+}
+
+/// Moves `path` to the Trash: the home one when it's on the same drive as home, else the
+/// drive's own `.Trash-<uid>`, as the freedesktop Trash spec says. Writes the `.trashinfo`
+/// that lets it be put back.
+pub fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let device = path.symlink_metadata()?.dev();
+    let home_trash = data_home().join("Trash");
+    let trash = if home_trash
+        .parent()
+        .and_then(|data| existing_ancestor(data).metadata().ok())
+        .is_some_and(|data| data.dev() == device)
+    {
+        home_trash
+    } else {
+        mount_top(&path, device).join(format!(".Trash-{}", unsafe_uid()))
+    };
+    let files = trash.join("files");
+    let info = trash.join("info");
+    std::fs::create_dir_all(&files)?;
+    std::fs::create_dir_all(&info)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the root can't go to the Trash"))?;
+    // A name free in both folders, its info file made first so two moves can't pick the same.
+    let mut candidate = name.to_owned();
+    let mut n = 1;
+    let info_file = loop {
+        let mut info_name = candidate.clone();
+        info_name.push(".trashinfo");
+        let info_file = info.join(&info_name);
+        if !files.join(&candidate).exists() {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&info_file)
+            {
+                Ok(_) => break info_file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        n += 1;
+        candidate = free_name_numbered(name, n);
+    };
+    let deleted = jiff::Zoned::now().strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    let text = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={deleted}\n",
+        percent_encode(path.as_os_str().as_bytes())
+    );
+    std::fs::write(&info_file, text)?;
+    let to = files.join(&candidate);
+    if let Err(error) = std::fs::rename(&path, &to) {
+        std::fs::remove_file(&info_file).ok();
+        return Err(error);
+    }
+    Ok(to)
+}
+
+fn free_name_numbered(name: &OsStr, n: u32) -> OsString {
+    let mut numbered = name.to_owned();
+    numbered.push(format!(" {n}"));
+    numbered
+}
+
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn existing_ancestor(path: &Path) -> &Path {
+    path.ancestors()
+        .find(|ancestor| ancestor.exists())
+        .unwrap_or(Path::new("/"))
+}
+
+/// The top folder of the drive `path` is on: the last ancestor on the same device.
+fn mount_top(path: &Path, device: u64) -> PathBuf {
+    let mut top = path.to_path_buf();
+    for ancestor in path.ancestors().skip(1) {
+        match ancestor.metadata() {
+            Ok(meta) if meta.dev() == device => top = ancestor.to_path_buf(),
+            _ => break,
+        }
+    }
+    top
+}
+
+fn unsafe_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// Paths in `.trashinfo` files are URL-encoded, all but `/` and safe characters.
+fn percent_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_names_count_up_before_the_extension() {
+        let folder = tempfile::tempdir().unwrap();
+        let at = folder.path();
+        assert_eq!(free_name(at, OsStr::new("notes.txt")), "notes.txt");
+        std::fs::write(at.join("notes.txt"), b"").unwrap();
+        std::fs::write(at.join("notes 2.txt"), b"").unwrap();
+        assert_eq!(free_name(at, OsStr::new("notes.txt")), "notes 3.txt");
+        assert_eq!(new_folder(at).unwrap(), "New Folder");
+        assert_eq!(new_folder(at).unwrap(), "New Folder 2");
+    }
+
+    #[test]
+    fn renaming_refuses_to_replace() {
+        let folder = tempfile::tempdir().unwrap();
+        let at = folder.path();
+        std::fs::write(at.join("a"), b"1").unwrap();
+        std::fs::write(at.join("b"), b"2").unwrap();
+        assert!(rename(at, OsStr::new("a"), OsStr::new("b")).is_err());
+        assert!(rename(at, OsStr::new("a"), OsStr::new("x/y")).is_err());
+        assert!(rename(at, OsStr::new("a"), OsStr::new("")).is_err());
+        rename(at, OsStr::new("a"), OsStr::new("c")).unwrap();
+        assert_eq!(std::fs::read(at.join("c")).unwrap(), b"1");
+    }
+
+    #[test]
+    fn the_trash_keeps_where_things_came_from() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir_in(data.path()).unwrap();
+        // SAFETY: tests in this crate don't read XDG_DATA_HOME from other threads.
+        unsafe { std::env::set_var("XDG_DATA_HOME", data.path()) };
+        let file = folder.path().join("old notes.txt");
+        std::fs::write(&file, b"gone").unwrap();
+        let trashed = move_to_trash(&file).unwrap();
+        assert!(!file.exists());
+        assert_eq!(std::fs::read(&trashed).unwrap(), b"gone");
+        let info = data.path().join("Trash/info/old notes.txt.trashinfo");
+        let text = std::fs::read_to_string(info).unwrap();
+        assert!(text.contains("old%20notes.txt"), "{text}");
+        assert!(text.contains("DeletionDate="));
+        // A second one of the same name gets a name of its own.
+        std::fs::write(&file, b"again").unwrap();
+        let second = move_to_trash(&file).unwrap();
+        assert_ne!(second, trashed);
+    }
+
+    #[test]
+    fn trash_paths_are_url_encoded() {
+        assert_eq!(percent_encode(b"/home/me/a b#c"), "/home/me/a%20b%23c");
+    }
+}

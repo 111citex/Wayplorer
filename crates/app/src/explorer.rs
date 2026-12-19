@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use waykit::{
+    Pixels, Point,
     ActiveTheme as _, Anchor, App, ClickEvent, Context, DispatchPhase, Entity,
     ExternalDragPayload, FileDragPaths, FocusHandle,
     Focusable, IntoElement, KeyDownEvent, MotionDurationExt as _, MouseButton, MouseDownEvent,
@@ -36,6 +37,11 @@ use wayplorer_fs::{
     Drive, Entry, Field, ListEvent, Listing, Place, RealFs, SortKey, Space, display_name, drives,
     list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
 };
+
+mod menu;
+mod tabs;
+
+use menu::MenuTarget;
 
 /// How tall a row of the Details view is.
 const ROW: f32 = 26.;
@@ -215,6 +221,15 @@ pub struct Explorer {
     /// After going up, the folder just left, to select once it's listed.
     reselect: Option<std::ffi::OsString>,
     message: Option<SharedString>,
+    /// The right-click menu: where, and for what.
+    menu: Option<(Point<Pixels>, MenuTarget)>,
+    /// An entry being renamed, its text field, and what that field says.
+    renaming: Option<(u32, Entity<TextArea>, Subscription)>,
+    /// A name to start renaming once it's listed (a new folder's).
+    pending_rename: Option<std::ffi::OsString>,
+    /// Every tab's folder and history; the active one's are `path` and `history` meanwhile.
+    tabs: Vec<(PathBuf, History)>,
+    active_tab: usize,
     places: Vec<Place>,
     /// Mounted drives, with their space once it's known.
     drives: Vec<(Drive, Option<Space>)>,
@@ -281,6 +296,11 @@ impl Explorer {
             typed: (String::new(), Instant::now()),
             reselect: None,
             message: None,
+            menu: None,
+            renaming: None,
+            pending_rename: None,
+            tabs: vec![(path.clone(), History::default())],
+            active_tab: 0,
             places: user_folders(&home),
             drives: Vec::new(),
             _pump: Task::ready(()),
@@ -347,6 +367,8 @@ impl Explorer {
         self.message = None;
         self.load = Load::Listing;
         self.editing_address = false;
+        self.renaming = None;
+        self.menu = None;
         self.listing = Some(list(path, Arc::new(RealFs)));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self._sort = Task::ready(());
@@ -847,7 +869,32 @@ impl Explorer {
             "=" | "+" if keys.control => return self.zoom_window(1, window, cx),
             "-" if keys.control => return self.zoom_window(-1, window, cx),
             "0" if keys.control => return self.zoom_window(0, window, cx),
+            "escape" if self.renaming.is_some() => return self.cancel_rename(window, cx),
+            "escape" if self.menu.is_some() => return self.close_menu(cx),
             "escape" if self.editing_address => return self.stop_editing_address(window, cx),
+            "t" if keys.control && !keys.shift => {
+                let path = self.path.clone();
+                return self.new_tab(path, true, window, cx);
+            }
+            "w" if keys.control => return self.close_tab(self.active_tab, window, cx),
+            "tab" if keys.control => {
+                let count = self.tabs.len();
+                let to = if keys.shift {
+                    (self.active_tab + count - 1) % count
+                } else {
+                    (self.active_tab + 1) % count
+                };
+                return self.switch_tab(to, window, cx);
+            }
+            "n" if keys.control && keys.shift => return self.make_folder(window, cx),
+            "t" if keys.control && keys.alt => {
+                let path = self.path.clone();
+                return self.terminal_here(path, cx);
+            }
+            "f4" => {
+                let path = self.path.clone();
+                return self.terminal_here(path, cx);
+            }
             "escape" if self.panel.is_some() => return self.close_panel(cx),
             _ => {}
         }
@@ -864,6 +911,12 @@ impl Explorer {
             "up" if keys.alt => self.up(window, cx),
             "backspace" => self.up(window, cx),
             "f5" => self.refresh(window, cx),
+            "f2" => {
+                if let Some(at) = self.cursor.filter(|at| self.selected.contains(at)) {
+                    self.start_rename(at, window, cx);
+                }
+            }
+            "delete" => self.trash_selected(window, cx),
             "up" => self.move_cursor(Move::By(-line), keys.shift),
             "down" => self.move_cursor(Move::By(line), keys.shift),
             "left" if grid => self.move_cursor(Move::By(-1), keys.shift),
@@ -1419,7 +1472,8 @@ impl Explorer {
             theme.secondary_label,
         );
         // One hover and click target for everything about a place, its space bar included.
-        let item = |id: (&'static str, usize), path: PathBuf, here: bool| {
+        let item = |id: (&'static str, usize), path: PathBuf, here: bool, pinned: bool| {
+            let (menu_path, tab_path) = (path.clone(), path.clone());
             div()
                 .id(id)
                 .flex()
@@ -1435,6 +1489,20 @@ impl Explorer {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.go(path.clone(), window, cx)
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let target = MenuTarget::Place(menu_path.clone(), pinned);
+                        this.open_menu(event.position, None, target, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        this.new_tab(tab_path.clone(), false, window, cx)
+                    }),
+                )
         };
         let label = |icon: &'static [u8], name: SharedString| {
             div()
@@ -1471,8 +1539,13 @@ impl Explorer {
                     (_, "Videos") => icons::PLACE_VIDEOS,
                     _ => icons::PLACE_FOLDER,
                 };
-                item(("place", at), place.path.clone(), place.path == self.path)
+                item(("place", at), place.path.clone(), place.path == self.path, false)
                     .child(label(icon, place.name.clone().into()))
+            }))
+            .when(!self.settings.pinned.is_empty(), |this| this.child(heading("Pinned")))
+            .children(self.settings.pinned.iter().enumerate().map(|(at, path)| {
+                item(("pinned", at), path.clone(), *path == self.path, true)
+                    .child(label(icons::PLACE_FOLDER, display_name(path).into_owned().into()))
             }))
             .when(!self.drives.is_empty(), |this| this.child(heading("Drives")))
             .children(self.drives.iter().enumerate().map(|(at, (drive, space))| {
@@ -1481,7 +1554,7 @@ impl Explorer {
                 } else {
                     icons::PLACE_DRIVE
                 };
-                item(("drive", at), drive.path.clone(), drive.path == self.path)
+                item(("drive", at), drive.path.clone(), drive.path == self.path, false)
                     .gap(px(7.))
                     .child(label(icon, drive.name.clone().into()))
                     .when_some(*space, |this, space| {
@@ -2258,6 +2331,24 @@ impl Explorer {
                                         this.clicked(at, event, window, cx)
                                     },
                                 ))
+.on_mouse_down(
+    MouseButton::Right,
+    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        window.focus(&this.focus, cx);
+        this.open_menu(event.position, Some(at), MenuTarget::Files, cx);
+    }),
+)
+.on_mouse_down(
+    MouseButton::Middle,
+    cx.listener(move |this, _, window, cx| {
+        let entry = &this.entries[at as usize];
+        if entry.is_folder() {
+            let path = this.path.join(&entry.name);
+            this.new_tab(path, false, window, cx);
+        }
+    }),
+)
                                 .child(
                                     div()
                                         .flex_1()
@@ -2282,11 +2373,26 @@ impl Explorer {
                                                 selected.then_some(on_accent),
                                             )
                                         })
-                                        .child(div().min_w_0().truncate().text_color(label).child(
-                                            SharedString::from(
-                                                entry.name.to_string_lossy().into_owned(),
-                                            ),
-                                        )),
+                                        .child(
+                                            match this
+                                                .renaming
+                                                .as_ref()
+                                                .filter(|(renamed, ..)| *renamed == at)
+                                            {
+                                                Some((_, field, _)) => div()
+                                                    .flex_1()
+                                                    .child(field.clone())
+                                                    .into_any_element(),
+                                                None => div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(label)
+                                                    .child(SharedString::from(
+                                                        entry.name.to_string_lossy().into_owned(),
+                                                    ))
+                                                    .into_any_element(),
+                                            },
+                                        ),
                                 )
                                 .child(cell(
                                     0,
@@ -2376,6 +2482,24 @@ impl Explorer {
                                             this.clicked(at, event, window, cx)
                                         },
                                     ))
+.on_mouse_down(
+    MouseButton::Right,
+    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        window.focus(&this.focus, cx);
+        this.open_menu(event.position, Some(at), MenuTarget::Files, cx);
+    }),
+)
+.on_mouse_down(
+    MouseButton::Middle,
+    cx.listener(move |this, _, window, cx| {
+        let entry = &this.entries[at as usize];
+        if entry.is_folder() {
+            let path = this.path.join(&entry.name);
+            this.new_tab(path, false, window, cx);
+        }
+    }),
+)
                                     .flex()
                                     .when(size.beside, |this| this.items_center().gap_2())
                                     .when(!size.beside, |this| {
@@ -2642,6 +2766,17 @@ impl Focusable for Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         waykit::theme_window(window, cx);
+        // A new folder is renamed as soon as it's listed.
+        if let Some(name) = self.pending_rename.clone()
+            && let Some(at) = self
+                .rows
+                .iter()
+                .copied()
+                .find(|&at| self.entries[at as usize].name == name)
+        {
+            self.pending_rename = None;
+            self.start_rename(at, window, cx);
+        }
         self.update_preview_video(cx);
         self.step_zoom(window);
         let preview_shown = self.preview_shown();
@@ -2702,6 +2837,7 @@ impl Render for Explorer {
         let theme = cx.theme();
         let (window_color, content, label) = (theme.window, theme.content, theme.label);
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2754,6 +2890,7 @@ impl Render for Explorer {
                 )
             })
             .child(self.toolbar(cx))
+            .children(self.tab_bar(cx))
             .child(
                 div()
                     .flex_1()
@@ -2787,6 +2924,20 @@ impl Render for Explorer {
                                         div()
                                             .id("items")
                                             .track_focus(&self.focus)
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    |this, event: &MouseDownEvent, window, cx| {
+                                                        window.focus(&this.focus, cx);
+                                                        this.open_menu(
+                                                            event.position,
+                                                            None,
+                                                            MenuTarget::Files,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
                                             .relative()
                                             .flex_1()
                                             .min_h_0()
@@ -2800,6 +2951,7 @@ impl Render for Explorer {
                     .children(preview),
             )
             .child(self.status_bar(cx))
+            .children(self.menu_view(cx))
     }
 }
 
