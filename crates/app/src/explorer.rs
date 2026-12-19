@@ -833,6 +833,11 @@ impl Explorer {
     fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
         self.settings.show_hidden = show;
         self.settings.save();
+        // A search going through folders skips hidden ones only while they're hidden: again.
+        if self.search.inside.is_some() {
+            let query = self.search.query.clone();
+            self.set_query(query, cx);
+        }
         self.refresh_rows();
         cx.notify();
     }
