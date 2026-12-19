@@ -1,18 +1,20 @@
-//! What's inside ZIP files (and the formats built on them: JAR, APK, EPUB, CBZ…), for the
-//! preview, and taking one file out when it's dragged to another app.
+//! What's inside archives, for the preview, and taking one file out when it's dragged to
+//! another app. ZIP (and what's built on it: JAR, APK, EPUB, CBZ, DOCX…), 7z, and TAR plain or
+//! compressed with gzip, xz, zstd or bzip2 are read in Rust; RAR through the system's `unrar`.
 
 use std::{
     fs::File,
     hash::{Hash, Hasher},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 /// The most entries listed, so a huge archive doesn't take forever.
 pub const MOST: usize = 5_000;
 
 /// One entry of an archive.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveEntry {
     /// Its path inside the archive, with `/` between folders.
     pub name: String,
@@ -21,30 +23,166 @@ pub struct ArchiveEntry {
     pub folder: bool,
 }
 
-/// Whether the preview can look inside this file.
-pub fn can_list(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy().to_lowercase();
-    ["zip", "jar", "apk", "epub", "cbz", "xpi", "docx", "xlsx", "pptx", "odt", "ods"]
-        .iter()
-        .any(|extension| {
-            name.strip_suffix(extension)
-                .is_some_and(|stem| stem.ends_with('.'))
-        })
+/// How a TAR is compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compression {
+    None,
+    Gzip,
+    Xz,
+    Zstd,
+    Bzip2,
 }
 
-/// The archive's entries, in its own order. Reads only its directory, not what's in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Zip,
+    SevenZ,
+    Tar(Compression),
+    Rar,
+}
+
+/// The format, by the file's name.
+fn format_of(name: &str) -> Option<Format> {
+    let name = name.to_lowercase();
+    let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| name.ends_with(suffix));
+    Some(if ends(&[".tar.gz", ".tgz"]) {
+        Format::Tar(Compression::Gzip)
+    } else if ends(&[".tar.xz", ".txz"]) {
+        Format::Tar(Compression::Xz)
+    } else if ends(&[".tar.zst", ".tzst"]) {
+        Format::Tar(Compression::Zstd)
+    } else if ends(&[".tar.bz2", ".tbz2", ".tbz"]) {
+        Format::Tar(Compression::Bzip2)
+    } else if ends(&[".tar"]) {
+        Format::Tar(Compression::None)
+    } else if ends(&[".7z"]) {
+        Format::SevenZ
+    } else if ends(&[".rar"]) {
+        Format::Rar
+    } else if ends(&[
+        ".zip", ".jar", ".apk", ".epub", ".cbz", ".xpi", ".docx", ".xlsx", ".pptx", ".odt",
+        ".ods", ".odp",
+    ]) {
+        Format::Zip
+    } else {
+        return None;
+    })
+}
+
+/// Whether the preview can look inside this file.
+pub fn can_list(name: &std::ffi::OsStr) -> bool {
+    format_of(&name.to_string_lossy()).is_some()
+}
+
+fn format(path: &Path) -> io::Result<Format> {
+    format_of(&path.to_string_lossy()).ok_or_else(|| io::Error::other("not an archive"))
+}
+
+/// A TAR's bytes, uncompressed.
+fn tar_reader(path: &Path, compression: Compression) -> io::Result<Box<dyn Read>> {
+    let file = io::BufReader::new(File::open(path)?);
+    Ok(match compression {
+        Compression::None => Box::new(file),
+        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        Compression::Xz => Box::new(lzma_rust2::XzReader::new(file, true)),
+        Compression::Zstd => Box::new(
+            ruzstd::decoding::StreamingDecoder::new(file).map_err(io::Error::other)?,
+        ),
+        Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+    })
+}
+
+/// The archive's entries, in its own order.
 pub fn list(path: &Path) -> io::Result<Vec<ArchiveEntry>> {
-    let mut archive = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
-    let mut entries = Vec::new();
-    for at in 0..archive.len().min(MOST) {
-        let entry = archive.by_index_raw(at).map_err(io::Error::other)?;
-        entries.push(ArchiveEntry {
-            name: entry.name().map_err(io::Error::other)?.to_string(),
-            size: entry.size(),
-            folder: entry.is_dir(),
-        });
+    match format(path)? {
+        Format::Zip => {
+            let mut archive = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let mut entries = Vec::new();
+            for at in 0..archive.len().min(MOST) {
+                let entry = archive.by_index_raw(at).map_err(io::Error::other)?;
+                entries.push(ArchiveEntry {
+                    name: entry.name().map_err(io::Error::other)?.to_string(),
+                    size: entry.size(),
+                    folder: entry.is_dir(),
+                });
+            }
+            Ok(entries)
+        }
+        Format::SevenZ => {
+            let reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+                .map_err(io::Error::other)?;
+            Ok(reader
+                .archive()
+                .files
+                .iter()
+                .take(MOST)
+                .map(|entry| ArchiveEntry {
+                    name: entry.name().to_string(),
+                    size: entry.size(),
+                    folder: entry.is_directory(),
+                })
+                .collect())
+        }
+        Format::Tar(compression) => {
+            let mut archive = tar::Archive::new(tar_reader(path, compression)?);
+            let mut entries = Vec::new();
+            for entry in archive.entries()?.take(MOST) {
+                let entry = entry?;
+                entries.push(ArchiveEntry {
+                    name: entry.path()?.to_string_lossy().into_owned(),
+                    size: entry.header().size().unwrap_or(0),
+                    folder: entry.header().entry_type().is_dir(),
+                });
+            }
+            Ok(entries)
+        }
+        Format::Rar => {
+            let output = Command::new("unrar")
+                .args(["lt", "-p-", "--"])
+                .arg(path)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|_| io::Error::other("RAR files need unrar installed"))?;
+            let entries = parse_unrar(&String::from_utf8_lossy(&output.stdout));
+            if entries.is_empty() && !output.status.success() {
+                return Err(io::Error::other("unrar couldn't read it"));
+            }
+            Ok(entries)
+        }
     }
-    Ok(entries)
+}
+
+/// `unrar lt` lists each entry as lines of `Name:`, `Type:` and `Size:`.
+fn parse_unrar(text: &str) -> Vec<ArchiveEntry> {
+    let mut entries = Vec::new();
+    let mut name: Option<String> = None;
+    let mut folder = false;
+    let mut size = 0;
+    let mut finish = |name: &mut Option<String>, folder: &mut bool, size: &mut u64| {
+        if let Some(done) = name.take() {
+            entries.push(ArchiveEntry {
+                name: done,
+                size: *size,
+                folder: *folder,
+            });
+        }
+        *folder = false;
+        *size = 0;
+    };
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(value) = line.strip_prefix("Name: ") {
+            finish(&mut name, &mut folder, &mut size);
+            name = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("Type: ") {
+            folder = value.trim() == "Directory";
+        } else if let Some(value) = line.strip_prefix("Size: ") {
+            size = value.trim().parse().unwrap_or(0);
+        }
+    }
+    finish(&mut name, &mut folder, &mut size);
+    entries.truncate(MOST);
+    entries
 }
 
 /// Takes `name` out of the archive at `path`, into a folder of its own under the runtime
@@ -61,13 +199,51 @@ pub fn extract(path: &Path, name: &str) -> io::Result<PathBuf> {
         .join(format!("{:016x}", hash.finish()));
     std::fs::create_dir_all(&folder)?;
     // Only the last part of its name, so nothing can land outside that folder.
-    let file_name = Path::new(name)
+    let file_name = Path::new(name.trim_end_matches('/'))
         .file_name()
         .ok_or_else(|| io::Error::other("an entry without a name"))?;
     let target = folder.join(file_name);
-    let mut archive = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
-    let mut entry = archive.by_name(name).map_err(io::Error::other)?;
-    io::copy(&mut entry, &mut File::create(&target)?)?;
+    match format(path)? {
+        Format::Zip => {
+            let mut archive = zip::ZipArchive::new(File::open(path)?).map_err(io::Error::other)?;
+            let mut entry = archive.by_name(name).map_err(io::Error::other)?;
+            io::copy(&mut entry, &mut File::create(&target)?)?;
+        }
+        Format::SevenZ => {
+            let mut reader =
+                sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+                    .map_err(io::Error::other)?;
+            let bytes = reader.read_file(name).map_err(io::Error::other)?;
+            std::fs::write(&target, bytes)?;
+        }
+        Format::Tar(compression) => {
+            let mut archive = tar::Archive::new(tar_reader(path, compression)?);
+            let mut found = false;
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                if entry.path()?.to_string_lossy() == name {
+                    io::copy(&mut entry, &mut File::create(&target)?)?;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "not in the archive"));
+            }
+        }
+        Format::Rar => {
+            let output = Command::new("unrar")
+                .args(["p", "-inul", "-p-", "--"])
+                .arg(path)
+                .arg(name)
+                .stdin(Stdio::null())
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other("unrar couldn't take it out"));
+            }
+            std::fs::write(&target, output.stdout)?;
+        }
+    }
     Ok(target)
 }
 
@@ -76,8 +252,12 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    fn names(entries: &[ArchiveEntry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
     #[test]
-    fn lists_and_takes_out_entries() {
+    fn zip_lists_and_takes_out_entries() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("test.zip");
         {
@@ -98,10 +278,103 @@ mod tests {
         assert_eq!(std::fs::read(&out).unwrap(), b"hello from inside");
     }
 
+    /// A TAR of one folder and one file, compressed by `compress`.
+    fn tar_with(path: &Path, compress: impl FnOnce(File) -> Box<dyn Write>) {
+        let mut builder = tar::Builder::new(compress(File::create(path).unwrap()));
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        builder.append_data(&mut header, "src/", io::empty()).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, "src/main.rs", &b"fn(){"[..]).unwrap();
+        builder.into_inner().unwrap().flush().unwrap();
+    }
+
+    #[test]
+    fn tars_plain_gzip_and_bzip2() {
+        let folder = tempfile::tempdir().unwrap();
+        let plain = folder.path().join("a.tar");
+        tar_with(&plain, |file| Box::new(file));
+        let gzip = folder.path().join("a.tar.gz");
+        tar_with(&gzip, |file| {
+            Box::new(flate2::write::GzEncoder::new(file, flate2::Compression::fast()))
+        });
+        let bzip = folder.path().join("a.tbz2");
+        tar_with(&bzip, |file| {
+            Box::new(bzip2::write::BzEncoder::new(file, bzip2::Compression::fast()))
+        });
+        for path in [&plain, &gzip, &bzip] {
+            let entries = list(path).unwrap();
+            assert_eq!(names(&entries), ["src/", "src/main.rs"], "{path:?}");
+            assert!(entries[0].folder);
+            assert_eq!(entries[1].size, 5);
+            let out = extract(path, "src/main.rs").unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"fn(){");
+        }
+    }
+
+    #[test]
+    fn seven_z_lists_and_takes_out_entries() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("source");
+        std::fs::create_dir_all(source.join("inner")).unwrap();
+        std::fs::write(source.join("inner/note.txt"), b"seven").unwrap();
+        let path = folder.path().join("a.7z");
+        sevenz_rust2::compress_to_path(&source, &path).unwrap();
+        let entries = list(&path).unwrap();
+        let note = entries
+            .iter()
+            .find(|entry| entry.name.ends_with("note.txt"))
+            .expect("the file is listed");
+        assert_eq!(note.size, 5);
+        let out = extract(&path, &note.name).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"seven");
+    }
+
+    #[test]
+    fn unrar_listings_are_read() {
+        let text = "
+UNRAR 7.10 freeware
+
+Archive: test.rar
+Details: RAR 5
+
+        Name: photos
+        Type: Directory
+    Modified: 2026-12-19 10:00
+
+        Name: photos/cat.png
+        Type: File
+        Size: 2048
+ Packed size: 1900
+";
+        assert_eq!(
+            parse_unrar(text),
+            [
+                ArchiveEntry {
+                    name: "photos".into(),
+                    size: 0,
+                    folder: true
+                },
+                ArchiveEntry {
+                    name: "photos/cat.png".into(),
+                    size: 2048,
+                    folder: false
+                },
+            ]
+        );
+    }
+
     #[test]
     fn archives_by_name() {
-        assert!(can_list(std::ffi::OsStr::new("Mod.JAR")));
-        assert!(can_list(std::ffi::OsStr::new("a.zip")));
-        assert!(!can_list(std::ffi::OsStr::new("a.tar.gz")));
+        let can = |name: &str| can_list(std::ffi::OsStr::new(name));
+        for name in ["Mod.JAR", "a.zip", "a.tar.gz", "a.tar.xz", "a.tar.zst", "a.7z", "a.rar"] {
+            assert!(can(name), "{name}");
+        }
+        assert!(!can("a.gz"));
+        assert!(!can("a.txt"));
     }
 }
