@@ -10,6 +10,7 @@ mod open;
 mod path;
 mod places;
 mod sort;
+mod watch;
 
 pub use actions::{
     free_name, move_to_trash, new_folder, open_terminal, rename, restore_from_trash,
@@ -20,3 +21,4 @@ pub use open::open_with_default_app;
 pub use places::{Drive, Place, Space, drives, space, user_folders};
 pub use path::{display_name, resolve_typed_path};
 pub use sort::{Field, SortKey, natural_cmp, sort_order};
+pub use watch::FolderWatch;

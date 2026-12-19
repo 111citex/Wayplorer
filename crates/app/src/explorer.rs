@@ -35,7 +35,7 @@ use waykit::{
 };
 use wayplorer_fs::{
     Drive, Entry, Field, ListEvent, Listing, Place, RealFs, SortKey, Space, display_name, drives,
-    list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
+    FolderWatch, list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
 };
 
 mod menu;
@@ -242,6 +242,12 @@ pub struct Explorer {
     drives: Vec<(Drive, Option<Space>)>,
     _pump: Task<()>,
     _sort: Task<()>,
+    /// Watches the folder shown, to list it again when other apps change it.
+    watch: Option<FolderWatch>,
+    _watching: Task<()>,
+    path_listed: Option<PathBuf>,
+    /// Names to select again once a folder listed again is in.
+    keep_selected: Vec<std::ffi::OsString>,
     _spaces: Task<()>,
     /// The video in the preview, while one is selected: its file, and its player and controls.
     preview_video: Option<(PathBuf, Entity<VideoControls>)>,
@@ -316,6 +322,10 @@ impl Explorer {
             drives: Vec::new(),
             _pump: Task::ready(()),
             _sort: Task::ready(()),
+            watch: None,
+            _watching: Task::ready(()),
+            path_listed: None,
+            keep_selected: Vec::new(),
             _spaces: Task::ready(()),
             preview_video: None,
             _address_events: address_events,
@@ -385,8 +395,31 @@ impl Explorer {
         self.editing_address = false;
         self.renaming = None;
         self.menu = None;
-        self.listing = Some(list(path, Arc::new(RealFs)));
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let same_folder = self.watch.is_some() && self.path_listed.as_deref() == Some(path.as_path());
+        self.listing = Some(list(path.clone(), Arc::new(RealFs)));
+        if !same_folder {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.keep_selected.clear();
+            self.watch = FolderWatch::new(&path).ok();
+            self.path_listed = Some(path);
+            self._watching = cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    let going = this.update(cx, |this, cx| {
+                        let changed = this.watch.as_mut().is_some_and(FolderWatch::changed);
+                        // Not while a name is being typed, or a listing is under way.
+                        if changed && this.renaming.is_none() && this.listing.is_none() {
+                            this.relist(cx);
+                        }
+                    });
+                    if going.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         self._sort = Task::ready(());
         self._pump = cx.spawn(async move |this, cx| {
             loop {
@@ -436,6 +469,18 @@ impl Explorer {
                     sort = true;
                     finished = true;
                     self.load = Load::Ready;
+                    if !self.keep_selected.is_empty() {
+                        let keep = std::mem::take(&mut self.keep_selected);
+                        self.selected = self
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, entry)| keep.contains(&entry.name))
+                            .map(|(at, _)| at as u32)
+                            .collect();
+                        self.cursor = self.selected.first().copied();
+                        self.anchor = self.cursor;
+                    }
                 }
                 ListEvent::Failed(error) => {
                     finished = true;

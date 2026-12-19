@@ -239,12 +239,14 @@ impl Explorer {
 
     /// Lists the folder again, keeping the selection by name.
     pub(super) fn relist(&mut self, cx: &mut Context<Self>) {
-        let keep = self
-            .cursor
-            .map(|at| self.entries[at as usize].name.clone());
+        let keep: Vec<OsString> = self
+            .selected
+            .iter()
+            .map(|&at| self.entries[at as usize].name.clone())
+            .collect();
         let path = self.path.clone();
         self.relist_path(path, cx);
-        self.reselect = keep;
+        self.keep_selected = keep;
     }
 
     pub(super) fn push_undo(&mut self, undo: Undo) {
