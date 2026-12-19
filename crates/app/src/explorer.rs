@@ -44,6 +44,7 @@ mod operations;
 mod picker;
 mod search;
 mod tabs;
+mod toast;
 
 use menu::MenuTarget;
 use operations::{Asking, Running, Undo};
@@ -228,6 +229,8 @@ pub struct Explorer {
     /// After going up, the folder just left, to select once it's listed.
     reselect: Option<std::ffi::OsString>,
     message: Option<SharedString>,
+    /// The message last seen while drawing, to start its clock once.
+    message_seen: Option<SharedString>,
     /// The right-click menu: where, and for what.
     menu: Option<(Point<Pixels>, MenuTarget)>,
     /// An entry being renamed, its text field, and what that field says.
@@ -285,7 +288,8 @@ impl Explorer {
     }
 
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let address = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Small));
+        // The same height as the path it replaces, and as the search beside it.
+        let address = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Regular));
         let address_events = cx.subscribe_in(&address, window, Self::on_address_event);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -339,6 +343,7 @@ impl Explorer {
             typed: (String::new(), Instant::now()),
             reselect: None,
             message: None,
+            message_seen: None,
             menu: None,
             renaming: None,
             pending_rename: None,
@@ -1176,9 +1181,10 @@ impl Explorer {
             .id("breadcrumbs")
             .flex()
             .items_center()
-            .h(px(28.))
-            .px_2()
-            .rounded(px(14.))
+            // As tall as the search beside it.
+            .h(px(24.))
+            .px_1p5()
+            .rounded(px(12.))
             .rounded_smoothing(1.)
             .bg(theme.raised)
             .border_1()
@@ -1198,7 +1204,6 @@ impl Explorer {
                         div()
                             .id(("crumb", index))
                             .px_1p5()
-                            .py_0p5()
                             .rounded(px(6.))
                             .cursor_pointer()
                             .when(index == last, |this| {
@@ -1511,34 +1516,16 @@ impl Explorer {
                 self.settings.show_hidden,
                 |this, on, cx| this.set_show_hidden(on, cx),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child("Preview panel")
-                    .child(
-                        SegmentedControl::new(
-                            "preview-mode",
-                            PreviewMode::ALL.map(PreviewMode::label),
-                            PreviewMode::ALL
-                                .iter()
-                                .position(|mode| *mode == self.settings.preview)
-                                .unwrap_or(1),
-                        )
-                        .size(ButtonSize::Small)
-                        .label("Preview panel")
-                        .on_pick({
-                            let this = this.clone();
-                            move |at, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.set_preview_mode(PreviewMode::ALL[at], cx)
-                                })
-                                .ok();
-                            }
-                        }),
-                    ),
-            )
+            .child(choice(
+                "preview-mode",
+                "Preview panel",
+                PreviewMode::ALL.map(PreviewMode::label).to_vec(),
+                PreviewMode::ALL
+                    .iter()
+                    .position(|mode| *mode == self.settings.preview)
+                    .unwrap_or(1),
+                |this, at, cx| this.set_preview_mode(PreviewMode::ALL[at], cx),
+            ))
             .child(choice(
                 "preview-style",
                 "Preview shows",
@@ -1658,7 +1645,7 @@ impl Explorer {
             let (menu_path, tab_path, drop_path) = (path.clone(), path.clone(), path.clone());
             div()
                 .id(id)
-                .map(|element| self.drop_target(element, drop_path, true, cx))
+                .map(|element| self.drop_target(element, drop_path, true, true, cx))
                 .flex()
                 .flex_col()
                 .px_2()
@@ -1708,6 +1695,7 @@ impl Explorer {
             .w(px(self.settings.sidebar_width))
             .h_full()
             .overflow_y_scroll()
+            .smooth_scroll()
             .px_2()
             .pb_2()
             .child(heading("Quick access"))
@@ -1950,6 +1938,7 @@ impl Explorer {
             .id("archive-preview")
             .size_full()
             .overflow_y_scroll()
+            .smooth_scroll()
             .p_1()
             .text_size(px(12.))
             .children(entries.iter().take(SHOWN).enumerate().map(|(at, entry)| {
@@ -2016,6 +2005,7 @@ impl Explorer {
             .id("text-preview")
             .size_full()
             .overflow_y_scroll()
+            .smooth_scroll()
             .p_3()
             .font_family("Noto Sans Mono")
             .text_size(px(11.5))
@@ -2232,7 +2222,7 @@ impl Explorer {
             .flex_none()
             .w(px(width))
             .h_full()
-            .when(!only_content, |this| this.overflow_y_scroll())
+            .when(!only_content, |this| this.overflow_y_scroll().smooth_scroll())
             .p_4()
             .flex()
             .flex_col()
@@ -2975,9 +2965,6 @@ impl Explorer {
             .child(div().flex_1())
             .children(running)
             .children(indexing)
-            .when_some(self.message.clone(), |this, message| {
-                this.child(div().text_color(theme.red).child(message))
-            })
             .when((zoom - 1.).abs() > 0.01, |this| {
                 this.child(format!("{:.0}%", zoom * 100.))
             })
@@ -3025,6 +3012,7 @@ impl Render for Explorer {
         }
         self.update_preview_video(cx);
         self.step_zoom(window);
+        self.time_message(cx);
         let preview_shown = self.preview_shown();
         let sideways = self.settings.fit == Fit::ScrollSideways;
 
@@ -3172,7 +3160,7 @@ impl Render for Explorer {
                                         div()
                                             .id("items")
                                             .map(|element| {
-                                                self.drop_target(element, self.path.clone(), false, cx)
+                                                self.drop_target(element, self.path.clone(), false, false, cx)
                                             })
                                             .track_focus(&self.focus)
                                             .on_mouse_down(
@@ -3203,6 +3191,7 @@ impl Render for Explorer {
             )
             .children(self.picker_bar(cx))
             .child(self.status_bar(cx))
+            .children(self.toast(cx))
             .children(self.menu_view(cx))
             .children(self.asking_view(cx))
     }

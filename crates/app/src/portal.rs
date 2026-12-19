@@ -261,6 +261,7 @@ pub fn make_default(executable: &std::path::Path) -> std::io::Result<()> {
     let file = folder.join("hyprland-portals.conf");
     let old = std::fs::read_to_string(&file).unwrap_or_default();
     std::fs::write(&file, with_file_chooser(&old))?;
+    crate::dbus::reload_services()?;
     std::process::Command::new("systemctl")
         .args(["--user", "restart", "xdg-desktop-portal"])
         .status()

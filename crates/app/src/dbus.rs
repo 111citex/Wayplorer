@@ -179,7 +179,24 @@ pub fn make_default(executable: &Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-mime")
         .args(["default", "wayplorer.desktop", "inode/directory"])
         .status()?;
-    Ok(())
+    reload_services()
+}
+
+/// Has the session bus read its service files again, so names just written there can start
+/// Wayplorer: until then, asking for them fails with "the name is not activatable".
+pub fn reload_services() -> std::io::Result<()> {
+    zbus::blocking::Connection::session()
+        .and_then(|bus| {
+            bus.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ReloadConfig",
+                &(),
+            )
+        })
+        .map(drop)
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

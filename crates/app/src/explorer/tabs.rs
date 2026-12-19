@@ -76,7 +76,7 @@ impl Explorer {
                     let shown = if current { &self.path } else { path };
                     div()
                         .id(("tab", at))
-                        .map(|element| self.drop_target(element, shown.clone(), false, cx))
+                        .map(|element| self.drop_target(element, shown.clone(), false, true, cx))
                         .flex()
                         .flex_1()
                         .min_w_0()

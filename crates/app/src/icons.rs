@@ -39,6 +39,19 @@ icon!(
     CLOSE,
     r#"<path d="M7.2 5.6 12 10.4l4.8-4.8a1.1 1.1 0 1 1 1.6 1.6L13.6 12l4.8 4.8a1.1 1.1 0 1 1-1.6 1.6L12 13.6l-4.8 4.8a1.1 1.1 0 1 1-1.6-1.6l4.8-4.8-4.8-4.8a1.1 1.1 0 0 1 1.6-1.6z"/>"#
 );
+// The toast's marks: something went wrong, something to know, something done.
+icon!(
+    NOTE_PROBLEM,
+    r#"<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19zM12 6.6a1.15 1.15 0 0 0-1.15 1.15v4.9a1.15 1.15 0 0 0 2.3 0v-4.9A1.15 1.15 0 0 0 12 6.6zm0 8.7a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 0 0 0-2.7z"/>"#
+);
+icon!(
+    NOTE_INFO,
+    r#"<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19zm0 3.9a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 0 0 0-2.7zm0 4.1a1.15 1.15 0 0 0-1.15 1.15v4.9a1.15 1.15 0 0 0 2.3 0v-4.9A1.15 1.15 0 0 0 12 10.5z"/>"#
+);
+icon!(
+    NOTE_DONE,
+    r#"<path fill-rule="evenodd" d="M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19zm4.4 6.3a1.05 1.05 0 0 0-1.5 0l-4.1 4.1-1.7-1.7a1.05 1.05 0 1 0-1.5 1.5l2.45 2.45a1.05 1.05 0 0 0 1.5 0l4.85-4.85a1.05 1.05 0 0 0 0-1.5z"/>"#
+);
 icon!(
     VIEW,
     r#"<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>"#

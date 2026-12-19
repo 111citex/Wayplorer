@@ -24,7 +24,8 @@ impl Explorer {
         let field = cx.new(|cx| {
             TextArea::single_line(cx)
                 .placeholder("Search")
-                .size(ButtonSize::Small)
+                // As tall as the path beside it.
+                .size(ButtonSize::Regular)
         });
         let events = cx.subscribe_in(&field, window, |this, field, event, window, cx| {
             match event {

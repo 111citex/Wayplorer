@@ -107,23 +107,44 @@ impl Explorer {
             });
         if entry.is_folder() {
             let folder = self.path.join(&entry.name);
-            self.drop_target(element, folder, true, cx)
+            self.drop_target(element, folder, true, true, cx)
         } else {
             element
         }
     }
 
-    /// Makes `element` a place to drop files into `folder`, from here or from other apps,
-    /// highlighted while something is over it. With `spring`, hovering it with a drag opens it.
-    pub(super) fn drop_target<E>(&self, element: E, folder: PathBuf, spring: bool, cx: &Context<Self>) -> E
+    /// Makes `element` a place to drop files into `folder`, from here or from other apps. With
+    /// `light`, it lights up while something is over it (not the area behind the files, so only
+    /// the folder under the pointer does), but never for a folder being dragged onto itself.
+    /// With `spring`, hovering it with a drag opens it.
+    pub(super) fn drop_target<E>(
+        &self,
+        element: E,
+        folder: PathBuf,
+        spring: bool,
+        light: bool,
+        cx: &Context<Self>,
+    ) -> E
     where
         E: InteractiveElement + 'static,
     {
         let highlight = cx.theme().selection;
-        let (inside, outside, springing) = (folder.clone(), folder.clone(), folder);
+        let (inside, outside, itself, springing) =
+            (folder.clone(), folder.clone(), folder.clone(), folder);
+        let element = if light {
+            element
+                .on_drag_over::<FileDrag>(move |style, drag: &FileDrag, _, _| {
+                    if drag.paths.contains(&itself) {
+                        style
+                    } else {
+                        style.bg(highlight)
+                    }
+                })
+                .on_drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(highlight))
+        } else {
+            element
+        };
         let element = element
-            .on_drag_over::<FileDrag>(move |style, _, _, _| style.bg(highlight))
-            .on_drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(highlight))
             .on_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
                 this.drop_files(drag.paths.clone(), inside.clone(), window, cx)
             }))
