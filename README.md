@@ -5,8 +5,6 @@ in Rust. It looks and feels like a Mac, works like Windows Explorer, and replace
 Thunar as both your file manager and the file picker every app opens (through the desktop
 portal), on Hyprland and other Wayland desktops.
 
-Designed by Mohamed A., who set every goal, the look and feel, and every optimization.
-
 > **Status:** in active development. It's used daily by its author, but expect rough edges.
 > Bug reports are welcome.
 
