@@ -172,38 +172,16 @@ impl Explorer {
         cx.notify();
     }
 
-    /// Puts the selection into a new ZIP beside it, off the window's thread.
-    pub(super) fn compress_selected(&mut self, cx: &mut Context<Self>) {
+    /// The selection's properties, each in a window of its own; with nothing selected, the
+    /// drive's.
+    pub(super) fn show_properties(&mut self, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
-        let Some(first) = paths.first() else { return };
-        let base = if paths.len() == 1 {
-            format!("{}.zip", display_name(first))
-        } else {
-            "Archive.zip".to_string()
-        };
-        let to = self.path.join(wayplorer_fs::free_name(&self.path, std::ffi::OsStr::new(&base)));
-        self.message = Some(format!("Compressing into {}…", display_name(&to)).into());
-        cx.spawn(async move |this, cx| {
-            let target = to.clone();
-            let done = cx
-                .background_executor()
-                .spawn(async move { crate::archive::compress(&paths, &target) })
-                .await;
-            this.update(cx, |this, cx| {
-                match done {
-                    Ok(()) => {
-                        this.message = None;
-                        this.push_undo(Undo::Made(vec![to.clone()]));
-                        this.relist(cx);
-                        this.keep_selected = to.file_name().map(ToOwned::to_owned).into_iter().collect();
-                    }
-                    Err(error) => this.message = Some(format!("Couldn't compress it: {error}").into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        if paths.is_empty() {
+            crate::properties::open(crate::properties::Of::Disk(self.path.clone()), cx);
+        }
+        for path in paths.into_iter().take(8) {
+            crate::properties::open(crate::properties::Of::Item(path), cx);
+        }
     }
 
     /// Puts the selection back from the Trash where it came from.
@@ -281,6 +259,13 @@ impl Explorer {
                     let unpin = path.clone();
                     items.push(place_item("Unpin from Sidebar", Box::new(move |this, _, cx| this.set_pinned(unpin.clone(), false, cx))));
                 }
+                // A drive's properties are the drive's; any other place's, the folder's.
+                let of = if self.drives.iter().any(|(drive, _)| drive.path == *path) {
+                    crate::properties::Of::Disk(path.clone())
+                } else {
+                    crate::properties::Of::Item(path.clone())
+                };
+                items.push(place_item("Properties", Box::new(move |_, _, cx| crate::properties::open(of.clone(), cx))));
             }
             MenuTarget::Result(at) => {
                 let at = *at;
@@ -334,6 +319,9 @@ impl Explorer {
                     ),
                 );
                 items.push(item("Refresh", |this, window, cx| this.refresh(window, cx)));
+                items.push(item("Properties", |this, _, cx| {
+                    crate::properties::open(crate::properties::Of::Disk(this.path.clone()), cx)
+                }));
                 if self.path == wayplorer_fs::trash_files() {
                     items.push(item("Empty Trash…", |this, _, cx| this.ask_empty_trash(cx)));
                 }
@@ -372,7 +360,10 @@ impl Explorer {
                 if single.is_some_and(|entry| !entry.is_folder() && crate::archive::can_list(&entry.name)) {
                     items.push(item("Extract…", |this, _, cx| this.ask_extract(cx)));
                 }
-                items.push(item("Compress to ZIP", |this, _, cx| this.compress_selected(cx)));
+                // One archive alone isn't compressed again; several, or anything else, can be.
+                if !single.is_some_and(|entry| !entry.is_folder() && crate::archive::can_list(&entry.name)) {
+                    items.push(item("Compress…", |this, window, cx| this.ask_compress(window, cx)));
+                }
                 if single_folder {
                     items.push(item("Open in New Tab", |this, window, cx| {
                         if let Some(path) = this.selected_paths().pop() {
@@ -426,6 +417,7 @@ impl Explorer {
                         },
                     ));
                 }
+                items.push(item("Properties", |this, _, cx| this.show_properties(cx)));
                 if self.path.starts_with(wayplorer_fs::trash_files()) {
                     items.push(item("Put Back", |this, _, cx| this.put_back_selected(cx)));
                     items.push(item("Delete for Good…", |this, _, cx| this.ask_delete_forever(cx)));

@@ -21,9 +21,9 @@ wayplorer-search.workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 # Looking inside ZIP files for the preview, and taking files out of them.
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 # 7z, TAR and its compressions, all in Rust. RAR goes through the system's `unrar`.
-sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "compress", "util"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["bzip2", "compress", "util", "aes256"] }
 tar = "0.4"
 flate2 = "1"
 lzma-rust2 = "0.26"
@@ -32,4 +32,4 @@ bzip2 = "0.6"
 
 [dev-dependencies]
 tempfile.workspace = true
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }

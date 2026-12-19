@@ -184,6 +184,37 @@ pub fn delete_forever(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What a folder holds, counted as it goes, for its properties.
+#[derive(Default)]
+pub struct Measure {
+    pub files: std::sync::atomic::AtomicU64,
+    pub folders: std::sync::atomic::AtomicU64,
+    /// The files' sizes added up (a link counts as itself, not what it leads to).
+    pub bytes: std::sync::atomic::AtomicU64,
+}
+
+/// Counts what's in `folder`, at every depth, on every core, into `measure`, until `stop` is
+/// set. Links aren't followed, so nothing is counted twice and loops can't happen.
+pub fn measure(folder: &Path, measure: &Measure, stop: &std::sync::atomic::AtomicBool) {
+    use rayon::prelude::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    if stop.load(Relaxed) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let entries: Vec<_> = entries.flatten().collect();
+    entries.par_iter().for_each(|entry| {
+        let Ok(meta) = entry.path().symlink_metadata() else { return };
+        if meta.is_dir() {
+            measure.folders.fetch_add(1, Relaxed);
+            self::measure(&entry.path(), measure, stop);
+        } else {
+            measure.files.fetch_add(1, Relaxed);
+            measure.bytes.fetch_add(meta.len(), Relaxed);
+        }
+    });
+}
+
 /// Where the home Trash keeps what's in it, made the first time it's asked for if it isn't
 /// there yet, so it can always be opened.
 pub fn trash_files() -> PathBuf {
@@ -330,6 +361,22 @@ fn percent_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_are_measured() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("a/b")).unwrap();
+        std::fs::write(folder.path().join("a/one"), [0; 10]).unwrap();
+        std::fs::write(folder.path().join("a/b/two"), [0; 5]).unwrap();
+        std::os::unix::fs::symlink(folder.path().join("a"), folder.path().join("loop")).unwrap();
+        let counted = Measure::default();
+        measure(folder.path(), &counted, &std::sync::atomic::AtomicBool::new(false));
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(counted.folders.load(Relaxed), 2);
+        // The link is a file of its own, not a way back in.
+        assert_eq!(counted.files.load(Relaxed), 3);
+        assert!(counted.bytes.load(Relaxed) >= 15);
+    }
 
     #[test]
     fn deleting_for_good() {

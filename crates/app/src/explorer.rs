@@ -59,8 +59,7 @@ const POPOVER_INNER: f32 = 276.;
 /// How long a hover takes to fade in and out, as Apple's controls do.
 const HOVER: Duration = Duration::from_millis(64);
 /// The least width of the preview panel while it plays a video, so its controls fit.
-#[allow(dead_code)]
-const VIDEO_PREVIEW: f32 = 720.;
+const VIDEO_PREVIEW: f32 = 658.;
 /// How narrow and how wide the preview panel may be dragged.
 const PREVIEW: (f32, f32) = (220., 720.);
 /// How long a folder may say nothing before it's shown as not responding.
@@ -1249,6 +1248,7 @@ impl Explorer {
             "up" if keys.alt => self.up(window, cx),
             "backspace" => self.up(window, cx),
             "f5" => self.refresh(window, cx),
+            "enter" if keys.alt => self.show_properties(cx),
             "f2" => {
                 if let Some(at) = self.cursor.filter(|at| self.selected.contains(at)) {
                     self.start_rename(at, window, cx);
@@ -2044,11 +2044,12 @@ impl Explorer {
 
     /// The preview's width: the one it was given, but never so narrow, while a video shows,
     /// that the video's controls stop fitting.
-    ///
-    /// For now the video's least width is off, so the panel can be dragged freely with a
-    /// video in it too (`VIDEO_PREVIEW` is kept for when the controls fit any width).
     fn preview_width(&self) -> f32 {
-        self.settings.preview_width
+        if self.preview_video.is_some() {
+            self.settings.preview_width.max(VIDEO_PREVIEW)
+        } else {
+            self.settings.preview_width
+        }
     }
 
     fn preview_shown(&self) -> bool {
@@ -2252,6 +2253,8 @@ impl Explorer {
             return Spinner::new("pdf-loading").into_any_element();
         }
         let more = pdf.count.map_or(0, |count| count.saturating_sub(pdf.pages.len()));
+        // The panel's padding (16 each side) and the list's (12 each side).
+        let page_width = (self.preview_width() - 56.).max(40.);
         let list = div()
             .id("pdf-preview")
             .size_full()
@@ -2265,11 +2268,13 @@ impl Explorer {
             .gap_3()
             // Each page exactly its own shape, so pages sit an even gap apart.
             .children(pdf.pages.iter().map(|page| {
+                // A box exactly the page's shape, the panel's width less its padding, and the
+                // page fitted inside it whole.
                 img(page.file.clone())
-                    .w_full()
                     .flex_none()
-                    .aspect_ratio(page.ratio)
-                    .object_fit(ObjectFit::Fill)
+                    .w(px(page_width))
+                    .h(px(page_width / page.ratio.max(0.01)))
+                    .object_fit(ObjectFit::Contain)
                     .rounded(px(3.))
             }))
             .when(pdf.count.is_none(), |this| {

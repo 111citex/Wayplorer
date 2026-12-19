@@ -9,12 +9,14 @@ mod format;
 mod history;
 mod icons;
 mod portal;
+mod properties;
 mod settings;
 
 use dbus::Request;
 use std::{path::PathBuf, sync::mpsc, time::Duration};
 use waykit::{
-    App, Bounds, QuitMode, Theme, WindowBounds, WindowOptions, application, prelude::*, px, size,
+    App, Bounds, QuitMode, Theme, WindowBounds, WindowHandle, WindowOptions, application, prelude::*, px,
+    size,
 };
 
 fn main() {
@@ -47,6 +49,7 @@ fn main() {
     if !items.is_empty() {
         first.push(Request::Items(items));
     }
+    let asked_for_paths = !first.is_empty();
     if first.is_empty() && !service {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         first.push(Request::Folders(vec![home]));
@@ -54,7 +57,11 @@ fn main() {
 
     let (requests, asked) = mpsc::channel();
     let Ok(bus) = dbus::start(requests) else {
-        // Another Wayplorer is running: it opens these instead, at once.
+        // Another Wayplorer is running. Asked for nothing (the launcher, "Files"), its window
+        // comes forward; asked for paths, it opens them in new windows.
+        if !asked_for_paths {
+            first = vec![Request::Focus { token: String::new() }];
+        }
         for request in &first {
             if let Err(error) = dbus::forward(request) {
                 eprintln!("wayplorer: couldn't reach the running Wayplorer: {error}");
@@ -115,7 +122,55 @@ fn handle(request: Request, cx: &mut App) {
                 open_window(folder, item.file_name().map(ToOwned::to_owned), cx);
             }
         }
+        Request::Show { paths, select, token } => {
+            let Some(open) = open_explorer(cx) else {
+                return handle(if select { Request::Items(paths) } else { Request::Folders(paths) }, cx);
+            };
+            open.update(cx, |explorer, window, cx| {
+                for path in paths {
+                    let (folder, item) = if select {
+                        (
+                            path.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")),
+                            path.file_name().map(ToOwned::to_owned),
+                        )
+                    } else {
+                        (path, None)
+                    };
+                    explorer.show_in_tab(folder, item, window, cx);
+                }
+                if !window.activate_with_token(&token) {
+                    window.activate();
+                }
+            })
+            .ok();
+        }
+        Request::Focus { token } => match open_explorer(cx) {
+            Some(open) => {
+                open.update(cx, |_, window, _| {
+                    if !window.activate_with_token(&token) {
+                        window.activate();
+                    }
+                })
+                .ok();
+            }
+            None => {
+                let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                open_window(home, None, cx);
+            }
+        },
+        Request::Properties(paths) => {
+            for path in paths {
+                properties::open(properties::Of::Item(path), cx);
+            }
+        }
     }
+}
+
+/// The explorer window last used, if one is open.
+fn open_explorer(cx: &mut App) -> Option<WindowHandle<explorer::Explorer>> {
+    cx.active_window()
+        .and_then(|window| window.downcast::<explorer::Explorer>())
+        .or_else(|| cx.windows().into_iter().find_map(|window| window.downcast::<explorer::Explorer>()))
 }
 
 fn open_window(folder: PathBuf, select: Option<std::ffi::OsString>, cx: &mut App) {

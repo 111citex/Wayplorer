@@ -334,41 +334,92 @@ fn unpack(path: &Path, folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Puts `paths` (folders with all that's in them) into a new ZIP file called `to`.
-pub fn compress(paths: &[PathBuf], to: &Path) -> io::Result<()> {
-    use std::io::Write as _;
-    let temporary = to.with_extension("zip.part");
-    let result = (|| {
-        let mut writer = zip::ZipWriter::new(File::create(&temporary)?);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .large_file(true);
-        fn add(
-            writer: &mut zip::ZipWriter<File>,
-            path: &Path,
-            inside: &str,
-            options: zip::write::SimpleFileOptions,
-        ) -> io::Result<()> {
-            let meta = path.symlink_metadata()?;
-            if meta.is_dir() {
-                writer.add_directory(format!("{inside}/"), options).map_err(io::Error::other)?;
-                for entry in std::fs::read_dir(path)? {
-                    let entry = entry?;
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    add(writer, &entry.path(), &format!("{inside}/{name}"), options)?;
-                }
-            } else if meta.is_file() {
-                writer.start_file(inside, options).map_err(io::Error::other)?;
-                io::copy(&mut File::open(path)?, writer)?;
-            }
-            Ok(())
+/// What a new archive is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pack {
+    Zip,
+    SevenZ,
+    TarGz,
+}
+
+impl Pack {
+    pub const ALL: [Pack; 3] = [Pack::Zip, Pack::SevenZ, Pack::TarGz];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pack::Zip => "ZIP",
+            Pack::SevenZ => "7z",
+            Pack::TarGz => "TAR.GZ",
         }
-        for path in paths {
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            add(&mut writer, path, &name, options)?;
+    }
+
+    /// The name's ending, with its dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Pack::Zip => ".zip",
+            Pack::SevenZ => ".7z",
+            Pack::TarGz => ".tar.gz",
         }
-        writer.finish().map_err(io::Error::other)?.flush()
-    })();
+    }
+
+    /// Whether it can be locked with a password.
+    pub fn takes_password(self) -> bool {
+        matches!(self, Pack::Zip | Pack::SevenZ)
+    }
+}
+
+/// How hard to squeeze: from fastest to smallest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Squeeze {
+    Store,
+    Fast,
+    Normal,
+    Smallest,
+}
+
+impl Squeeze {
+    pub const ALL: [Squeeze; 4] = [Squeeze::Store, Squeeze::Fast, Squeeze::Normal, Squeeze::Smallest];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Squeeze::Store => "None",
+            Squeeze::Fast => "Fast",
+            Squeeze::Normal => "Normal",
+            Squeeze::Smallest => "Smallest",
+        }
+    }
+
+    /// The level on a 0 to 9 scale.
+    fn level(self) -> u32 {
+        match self {
+            Squeeze::Store => 0,
+            Squeeze::Fast => 1,
+            Squeeze::Normal => 6,
+            Squeeze::Smallest => 9,
+        }
+    }
+}
+
+/// How to make a new archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackOptions {
+    pub pack: Pack,
+    pub squeeze: Squeeze,
+    /// Locks it, for the formats that can be locked.
+    pub password: Option<String>,
+}
+
+/// Puts `paths` (folders with all that's in them) into a new archive called `to`, as `options`
+/// say: written under another name first, so a failure leaves nothing behind.
+pub fn compress_with(paths: &[PathBuf], to: &Path, options: &PackOptions) -> io::Result<()> {
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let temporary = PathBuf::from(part);
+    let result = match options.pack {
+        Pack::Zip => write_zip(paths, &temporary, options),
+        Pack::SevenZ => write_7z(paths, &temporary, options),
+        Pack::TarGz => write_tar_gz(paths, &temporary, options),
+    };
     match result {
         Ok(()) => std::fs::rename(&temporary, to),
         Err(error) => {
@@ -376,6 +427,105 @@ pub fn compress(paths: &[PathBuf], to: &Path) -> io::Result<()> {
             Err(error)
         }
     }
+}
+
+/// Each path's own name, and every file and folder under it, with the names they get inside
+/// an archive. Links aren't followed.
+fn walk(paths: &[PathBuf]) -> io::Result<Vec<(PathBuf, String, bool)>> {
+    fn add(path: &Path, inside: String, out: &mut Vec<(PathBuf, String, bool)>) -> io::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if meta.is_dir() {
+            out.push((path.to_path_buf(), inside.clone(), true));
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                add(&entry.path(), format!("{inside}/{name}"), out)?;
+            }
+        } else if meta.is_file() {
+            out.push((path.to_path_buf(), inside, false));
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        add(path, name, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn write_zip(paths: &[PathBuf], to: &Path, options: &PackOptions) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut writer = zip::ZipWriter::new(File::create(to)?);
+    let mut file_options = zip::write::SimpleFileOptions::default()
+        .compression_method(if options.squeeze == Squeeze::Store {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        })
+        .large_file(true);
+    if options.squeeze != Squeeze::Store {
+        file_options = file_options.compression_level(Some(i64::from(options.squeeze.level())));
+    }
+    if let Some(password) = options.password.as_deref().filter(|password| !password.is_empty()) {
+        file_options = file_options.with_aes_encryption(zip::AesMode::Aes256, password);
+    }
+    for (path, inside, folder) in walk(paths)? {
+        if folder {
+            writer.add_directory(format!("{inside}/"), file_options).map_err(io::Error::other)?;
+        } else {
+            writer.start_file(inside, file_options).map_err(io::Error::other)?;
+            io::copy(&mut File::open(&path)?, &mut writer)?;
+        }
+    }
+    writer.finish().map_err(io::Error::other)?.flush()
+}
+
+fn write_7z(paths: &[PathBuf], to: &Path, options: &PackOptions) -> io::Result<()> {
+    use sevenz_rust2::{ArchiveEntry as SevenEntry, ArchiveWriter, encoder_options::Lzma2Options};
+    let mut writer = ArchiveWriter::create(to).map_err(io::Error::other)?;
+    let threads = std::thread::available_parallelism().map_or(2, |cores| cores.get() as u32);
+    let mut methods: Vec<sevenz_rust2::EncoderConfiguration> = Vec::new();
+    if let Some(password) = options.password.as_deref().filter(|password| !password.is_empty()) {
+        methods.push(sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::from(password)).into());
+    }
+    methods.push(Lzma2Options::from_level_mt(options.squeeze.level(), threads, 1 << 24).into());
+    writer.set_content_methods(methods);
+    for (path, inside, folder) in walk(paths)? {
+        if folder {
+            writer
+                .push_archive_entry::<File>(SevenEntry::new_directory(&inside), None)
+                .map_err(io::Error::other)?;
+        } else {
+            writer
+                .push_archive_entry(SevenEntry::from_path(&path, inside), Some(File::open(&path)?))
+                .map_err(io::Error::other)?;
+        }
+    }
+    writer.finish().map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn write_tar_gz(paths: &[PathBuf], to: &Path, options: &PackOptions) -> io::Result<()> {
+    let level = flate2::Compression::new(options.squeeze.level());
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(File::create(to)?, level));
+    tar.follow_symlinks(false);
+    for path in paths {
+        let name = path.file_name().map(PathBuf::from).unwrap_or_default();
+        if path.is_dir() {
+            tar.append_dir_all(&name, path)?;
+        } else {
+            tar.append_path_with_name(path, &name)?;
+        }
+    }
+    tar.into_inner()?.finish()?;
+    Ok(())
+}
+
+/// Puts `paths` (folders with all that's in them) into a new ZIP file called `to`.
+#[cfg(test)]
+pub fn compress(paths: &[PathBuf], to: &Path) -> io::Result<()> {
+    compress_with(paths, to, &PackOptions { pack: Pack::Zip, squeeze: Squeeze::Normal, password: None })
 }
 
 /// The entries as a tree, ready to show: every folder there (some archives leave folders out,
@@ -426,6 +576,35 @@ pub fn parents_of(name: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_format_round_trips() {
+        use super::{Pack, PackOptions, Squeeze};
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("stuff");
+        std::fs::create_dir_all(source.join("deep")).unwrap();
+        std::fs::write(source.join("deep/a.txt"), "hello").unwrap();
+        std::fs::write(folder.path().join("b.txt"), "bee").unwrap();
+        let inputs = [source.clone(), folder.path().join("b.txt")];
+        for pack in Pack::ALL {
+            for password in [None, Some("secret".to_string())] {
+                if password.is_some() && !pack.takes_password() {
+                    continue;
+                }
+                let to = folder.path().join(format!("out{}", pack.extension()));
+                let options = PackOptions { pack, squeeze: Squeeze::Normal, password: password.clone() };
+                super::compress_with(&inputs, &to, &options).unwrap();
+                assert!(std::fs::metadata(&to).unwrap().len() > 0, "{pack:?}");
+                // What's inside is listed, the folder's name kept.
+                if password.is_none() {
+                    let names: Vec<String> = super::list(&to).unwrap().into_iter().map(|entry| entry.name).collect();
+                    assert!(names.iter().any(|name| name.trim_end_matches('/') == "stuff/deep/a.txt"), "{pack:?}: {names:?}");
+                    assert!(names.iter().any(|name| name == "b.txt"), "{pack:?}: {names:?}");
+                }
+                std::fs::remove_file(&to).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn extracting_here_keeps_both() {
         let folder = tempfile::tempdir().unwrap();

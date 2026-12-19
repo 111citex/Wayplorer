@@ -13,7 +13,7 @@ mod sort;
 mod watch;
 
 pub use actions::{
-    delete_forever, empty_trash, free_name, is_in_trash, move_to_trash, new_folder, open_terminal,
+    Measure, delete_forever, empty_trash, free_name, is_in_trash, measure, move_to_trash, new_folder, open_terminal,
     rename, restore_from_trash, trash_files,
 };
 pub use ops::{OnConflict, OpKind, Outcome, Progress, conflicts, is_partial_copy, run, start};

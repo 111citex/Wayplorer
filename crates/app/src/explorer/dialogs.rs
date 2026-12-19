@@ -22,7 +22,22 @@ pub(super) enum Dialog {
         open_after: bool,
     },
     EmptyTrash,
+    Compress {
+        paths: Vec<PathBuf>,
+        name: Entity<TextArea>,
+        password: Entity<TextArea>,
+        pack: crate::archive::Pack,
+        squeeze: crate::archive::Squeeze,
+        advanced: bool,
+    },
 }
+
+/// Ready-made choices for compressing: a name, a format and how hard to squeeze.
+const PRESETS: [(&str, crate::archive::Pack, crate::archive::Squeeze); 3] = [
+    ("Quick ZIP", crate::archive::Pack::Zip, crate::archive::Squeeze::Fast),
+    ("Balanced ZIP", crate::archive::Pack::Zip, crate::archive::Squeeze::Normal),
+    ("Smallest 7z", crate::archive::Pack::SevenZ, crate::archive::Squeeze::Smallest),
+];
 
 impl Explorer {
     /// Asks before deleting the selection for good: Shift + Delete, or Delete in the Trash.
@@ -151,6 +166,76 @@ impl Explorer {
                         }
                     }
                     Err(error) => this.message = Some(format!("Couldn't extract it: {error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks how to compress the selection: a name, a preset, and, folded away, the format,
+    /// how hard to squeeze and a password.
+    pub(super) fn ask_compress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        let Some(first) = paths.first() else { return };
+        let base = if paths.len() == 1 {
+            display_name(first).into_owned()
+        } else {
+            "Archive".to_string()
+        };
+        let name = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Regular));
+        name.update(cx, |field, cx| {
+            field.set_text(&base, cx);
+            field.select_range(0, base.len(), cx);
+        });
+        let password = cx.new(|cx| {
+            TextArea::single_line(cx).size(ButtonSize::Regular).placeholder("No password")
+        });
+        let _ = window;
+        self.dialog = Some(Dialog::Compress {
+            paths,
+            name,
+            password,
+            pack: crate::archive::Pack::Zip,
+            squeeze: crate::archive::Squeeze::Normal,
+            advanced: false,
+        });
+        cx.notify();
+    }
+
+    /// Compresses as the dialog says, off the window's thread.
+    fn compress_now(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Compress { paths, name, password, pack, squeeze, .. }) = self.dialog.take() else {
+            return;
+        };
+        let base = name.read(cx).text(cx).trim().to_string();
+        let base = if base.is_empty() { "Archive".to_string() } else { base.replace('/', "-") };
+        let password = password.read(cx).text(cx);
+        let options = crate::archive::PackOptions {
+            pack,
+            squeeze,
+            password: (pack.takes_password() && !password.is_empty()).then_some(password),
+        };
+        let file = format!("{base}{}", pack.extension());
+        let to = self.path.join(wayplorer_fs::free_name(&self.path, std::ffi::OsStr::new(&file)));
+        self.message = Some(format!("Compressing into {}…", display_name(&to)).into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let target = to.clone();
+            let done = cx
+                .background_executor()
+                .spawn(async move { crate::archive::compress_with(&paths, &target, &options) })
+                .await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(()) => {
+                        this.message = None;
+                        this.push_undo(Undo::Made(vec![to.clone()]));
+                        this.relist(cx);
+                        this.keep_selected = to.file_name().map(ToOwned::to_owned).into_iter().collect();
+                    }
+                    Err(error) => this.message = Some(format!("Couldn't compress it: {error}").into()),
                 }
                 cx.notify();
             })
@@ -325,6 +410,159 @@ impl Explorer {
                     .button(AlertButton::new("Into a New Folder", AlertRole::Main, extract(false)))
                     .button(AlertButton::new("Here", AlertRole::Normal, extract(true)))
                     .button(cancel)
+            }
+            Dialog::Compress { paths, name, password, pack, squeeze, advanced } => {
+                let theme = cx.theme();
+                let secondary = theme.secondary_label;
+                let (pack, squeeze, advanced) = (*pack, *squeeze, *advanced);
+                const INNER: f32 = 304.;
+                let heading = |text: &'static str| {
+                    div().text_size(px(11.)).font_weight(waykit::FontWeight::SEMIBOLD).text_color(secondary).child(text)
+                };
+                let set = |change: fn(&mut Dialog, usize)| {
+                    let this = this.clone();
+                    move |at: usize, _: &mut Window, cx: &mut App| {
+                        this.update(cx, |this, cx| {
+                            if let Some(dialog) = &mut this.dialog {
+                                change(dialog, at);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                };
+                let preset = PRESETS.iter().position(|(_, p, s)| *p == pack && *s == squeeze);
+                let mut content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Name"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().flex_1().min_w_0().child(name.clone()))
+                            .child(div().flex_none().text_color(secondary).child(pack.extension())),
+                    )
+                    .child(heading("Preset"))
+                    .child(
+                        SegmentedControl::new(
+                            "compress-preset",
+                            PRESETS.map(|(label, ..)| label).to_vec(),
+                            preset.unwrap_or(usize::MAX),
+                        )
+                        .size(ButtonSize::Small)
+                        .segment_width(INNER / PRESETS.len() as f32)
+                        .label("Preset")
+                        .on_pick(set(|dialog, at| {
+                            if let Dialog::Compress { pack, squeeze, .. } = dialog {
+                                (*pack, *squeeze) = (PRESETS[at].1, PRESETS[at].2);
+                            }
+                        })),
+                    )
+                    .child(
+                        div()
+                            .id("compress-advanced")
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .pt_1()
+                            .text_size(px(12.))
+                            .text_color(secondary)
+                            .cursor_pointer()
+                            .child(
+                                svg()
+                                    .data(if advanced { icons::CHEVRON_DOWN } else { icons::FORWARD })
+                                    .size(px(10.))
+                                    .text_color(secondary),
+                            )
+                            .child("Advanced")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(Dialog::Compress { advanced, .. }) = &mut this.dialog {
+                                    *advanced = !*advanced;
+                                }
+                                cx.notify();
+                            })),
+                    );
+                if advanced {
+                    use crate::archive::{Pack, Squeeze};
+                    content = content
+                        .child(heading("Format"))
+                        .child(
+                            SegmentedControl::new(
+                                "compress-format",
+                                Pack::ALL.map(Pack::label).to_vec(),
+                                Pack::ALL.iter().position(|known| *known == pack).unwrap_or(0),
+                            )
+                            .size(ButtonSize::Small)
+                            .segment_width(INNER / Pack::ALL.len() as f32)
+                            .label("Format")
+                            .on_pick(set(|dialog, at| {
+                                if let Dialog::Compress { pack, .. } = dialog {
+                                    *pack = Pack::ALL[at];
+                                }
+                            })),
+                        )
+                        .child(heading("Compression"))
+                        .child(
+                            SegmentedControl::new(
+                                "compress-squeeze",
+                                Squeeze::ALL.map(Squeeze::label).to_vec(),
+                                Squeeze::ALL.iter().position(|known| *known == squeeze).unwrap_or(2),
+                            )
+                            .size(ButtonSize::Small)
+                            .segment_width(INNER / Squeeze::ALL.len() as f32)
+                            .label("Compression")
+                            .on_pick(set(|dialog, at| {
+                                if let Dialog::Compress { squeeze, .. } = dialog {
+                                    *squeeze = Squeeze::ALL[at];
+                                }
+                            })),
+                        )
+                        .child(heading("Password"))
+                        .child(if pack.takes_password() {
+                            div().child(password.clone()).into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(12.))
+                                .text_color(secondary)
+                                .child("TAR.GZ can't be locked: pick ZIP or 7z for a password.")
+                                .into_any_element()
+                        });
+                }
+                // At most three quarters of the window, what's past that scrolling.
+                let content = div()
+                    .relative()
+                    .group("compress-bar")
+                    .child(
+                        div()
+                            .id("compress-scroll")
+                            .max_h(px((self.viewport_height * 0.75 - 170.).max(160.)))
+                            .overflow_y_scroll()
+                            .smooth_scroll()
+                            .track_scroll(&self.popover_scroll)
+                            .child(content),
+                    )
+                    .child(super::hover_bar("compress-bar", &self.popover_scroll, cx));
+                let count = paths.len();
+                Alert::new(
+                    "compress",
+                    if count == 1 {
+                        format!("Compress “{}”", display_name(&paths[0]))
+                    } else {
+                        format!("Compress {count} items")
+                    },
+                )
+                .width(340.)
+                .content(content)
+                .focus_first(name.read(cx).focus_handle(cx))
+                .button(AlertButton::new(
+                    "Compress",
+                    AlertRole::Main,
+                    act(|this, _, cx| this.compress_now(cx)),
+                ))
+                .button(cancel)
             }
             Dialog::EmptyTrash => Alert::new("empty-trash", "Empty the Trash?")
                 .message("Everything in it will be deleted for good. This can't be undone.")

@@ -136,3 +136,32 @@ impl Explorer {
         )
     }
 }
+
+impl Explorer {
+    /// Shows `folder` in a new tab (or here, if it's the folder shown), with `item` selected:
+    /// what "Show in folder" from another app does to an open window.
+    pub fn show_in_tab(
+        &mut self,
+        folder: PathBuf,
+        item: Option<std::ffi::OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.path != folder {
+            self.new_tab(folder, true, window, cx);
+            if let Some(item) = item {
+                self.keep_selected = vec![item.clone()];
+                self.reselect = Some(item);
+            }
+        } else if let Some(item) = item {
+            // Already listed here: selected at once.
+            if let Some(at) = self.entries.iter().position(|entry| entry.name == item) {
+                self.selected = BTreeSet::from([at as u32]);
+                self.cursor = Some(at as u32);
+                self.anchor = self.cursor;
+                self.reselect = Some(item);
+            }
+        }
+        cx.notify();
+    }
+}

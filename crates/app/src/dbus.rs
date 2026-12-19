@@ -14,10 +14,25 @@ const OWN_PATH: &str = "/io/github/wayplorer/Wayplorer";
 /// What the running instance is asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// Open these folders, each in a window of its own.
+    /// Open these folders, each in a window of its own: a run with paths asked for them.
     Folders(Vec<PathBuf>),
-    /// Open the folders these are in, with them selected.
+    /// Open the folders these are in, with them selected, each in a window of its own.
     Items(Vec<PathBuf>),
+    /// Show these in the window that's open, each in a new tab there, and bring it forward:
+    /// what "Show in folder" asks. Items are shown selected in their folders. `token` lets
+    /// the window come forward on Wayland.
+    Show { paths: Vec<PathBuf>, select: bool, token: String },
+    /// Bring the window that's open forward: a run with nothing asked, from the launcher.
+    Focus { token: String },
+    /// The properties of these, in windows of their own.
+    Properties(Vec<PathBuf>),
+}
+
+/// The token the launcher gave this run for bringing a window forward, if any.
+pub fn activation_token() -> String {
+    std::env::var("XDG_ACTIVATION_TOKEN")
+        .or_else(|_| std::env::var("DESKTOP_STARTUP_ID"))
+        .unwrap_or_default()
 }
 
 /// A path from an argument or a URI: `file://` addresses decoded, relative paths made whole.
@@ -66,11 +81,15 @@ struct Own(mpsc::Sender<Request>);
 
 #[zbus::interface(name = "io.github.wayplorer.Wayplorer")]
 impl Own {
-    /// Opens folders (`select` false) or shows items in theirs (`select` true).
-    fn open(&self, paths: Vec<String>, select: bool) {
-        let paths = paths.iter().map(|path| path_of(path)).collect();
+    /// Opens folders (`select` false) or shows items in theirs (`select` true), in windows of
+    /// their own; with no paths, brings the open window forward. `token` is the run's
+    /// activation token.
+    fn open(&self, paths: Vec<String>, select: bool, token: String) {
+        let paths: Vec<PathBuf> = paths.iter().map(|path| path_of(path)).collect();
         self.0
-            .send(if select {
+            .send(if paths.is_empty() {
+                Request::Focus { token }
+            } else if select {
                 Request::Items(paths)
             } else {
                 Request::Folders(paths)
@@ -83,21 +102,24 @@ struct FileManager(mpsc::Sender<Request>);
 
 #[zbus::interface(name = "org.freedesktop.FileManager1")]
 impl FileManager {
-    fn show_folders(&self, uris: Vec<String>, _startup_id: &str) {
+    fn show_folders(&self, uris: Vec<String>, startup_id: &str) {
+        let paths = uris.iter().map(|uri| path_of(uri)).collect();
         self.0
-            .send(Request::Folders(uris.iter().map(|uri| path_of(uri)).collect()))
+            .send(Request::Show { paths, select: false, token: startup_id.to_string() })
             .ok();
     }
 
-    fn show_items(&self, uris: Vec<String>, _startup_id: &str) {
+    fn show_items(&self, uris: Vec<String>, startup_id: &str) {
+        let paths = uris.iter().map(|uri| path_of(uri)).collect();
         self.0
-            .send(Request::Items(uris.iter().map(|uri| path_of(uri)).collect()))
+            .send(Request::Show { paths, select: true, token: startup_id.to_string() })
             .ok();
     }
 
-    /// Properties aren't a window of their own yet: the item is shown, selected.
     fn show_item_properties(&self, uris: Vec<String>, _startup_id: &str) {
-        self.show_items(uris, _startup_id);
+        self.0
+            .send(Request::Properties(uris.iter().map(|uri| path_of(uri)).collect()))
+            .ok();
     }
 }
 
@@ -145,9 +167,12 @@ pub fn forward(request: &Request) -> zbus::Result<()> {
     let connection = zbus::blocking::Connection::session()?;
     let (paths, select) = match request {
         Request::Folders(paths) => (to_strings(paths), false),
-        Request::Items(paths) => (to_strings(paths), true),
+        Request::Items(paths) | Request::Properties(paths) => (to_strings(paths), true),
+        Request::Show { paths, select, .. } => (to_strings(paths), *select),
+        Request::Focus { .. } => (Vec::new(), false),
     };
-    connection.call_method(Some(OWN_NAME), OWN_PATH, Some(OWN_NAME), "Open", &(paths, select))?;
+    let token = activation_token();
+    connection.call_method(Some(OWN_NAME), OWN_PATH, Some(OWN_NAME), "Open", &(paths, select, token))?;
     Ok(())
 }
 
