@@ -12,6 +12,9 @@ use std::{
 };
 
 /// Folders not worth searching: caches, build output, version control's insides.
+mod live;
+pub use live::{Change, Changes, watch};
+
 const SKIPPED: &[&str] = &[
     ".cache", ".git", "node_modules", "target", ".cargo", ".rustup", ".npm", ".local/share/Trash",
     ".var", "__pycache__", ".venv", ".gradle", ".m2",
@@ -38,6 +41,11 @@ pub struct Found {
 impl Index {
     pub fn len(&self) -> usize {
         self.paths.len()
+    }
+
+    /// Every folder in it.
+    pub fn folders(&self) -> impl Iterator<Item = &Path> {
+        self.paths.iter().zip(&self.folders).filter(|(_, folder)| **folder).map(|(path, _)| path.as_path())
     }
 
     pub fn is_empty(&self) -> bool {

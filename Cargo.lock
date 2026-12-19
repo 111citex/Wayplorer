@@ -7377,6 +7377,7 @@ dependencies = [
 name = "wayplorer-index"
 version = "0.0.0"
 dependencies = [
+ "inotify",
  "memchr",
  "rayon",
  "tempfile",

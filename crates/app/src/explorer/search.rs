@@ -33,6 +33,11 @@ pub(super) struct SearchState {
     pub(super) inside: Option<InsideRun>,
     /// Counts the queries, so a search answering an older one is dropped.
     generation: u64,
+    /// What's changed in the home folder since the index was built, kept up by inotify, and
+    /// whether that's news since the results were last made; how to stop watching.
+    live: Arc<Mutex<wayplorer_index::Changes>>,
+    live_news: Arc<AtomicBool>,
+    live_stop: Option<Arc<AtomicBool>>,
 }
 
 /// A search inside files: under which folder, how to stop it, how many files it's looked in,
@@ -96,6 +101,7 @@ impl Explorer {
         } else if let (Some(index), true) = (self.search.index.clone(), self.settings.indexing)
             && wanted
         {
+            let live = self.search.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             if parsed.has_filters() {
                 // Filters may need each file's size or date: off the window's thread.
                 let generation = self.search.generation;
@@ -103,9 +109,15 @@ impl Explorer {
                     let found = cx
                         .background_executor()
                         .spawn(async move {
-                            index.search_where(&parsed.words, MOST, |found| {
-                                parsed.matches_path(&found.path, found.folder)
-                            })
+                            let keep = |found: &Found| {
+                                !live.is_gone(&found.path) && parsed.matches_path(&found.path, found.folder)
+                            };
+                            // What's new first, then what the index has.
+                            let mut found: Vec<Found> =
+                                live.added_matching(&parsed.words, keep).cloned().collect();
+                            found.extend(index.search_where(&parsed.words, MOST, keep));
+                            found.truncate(MOST);
+                            found
                         })
                         .await;
                     this.update(cx, |this, cx| {
@@ -118,7 +130,10 @@ impl Explorer {
                 })
                 .detach();
             } else {
-                self.search.results = index.search(&parsed.words, MOST);
+                let mut found: Vec<Found> = live.added_matching(&parsed.words, |_| true).cloned().collect();
+                found.extend(index.search_where(&parsed.words, MOST, |found| !live.is_gone(&found.path)));
+                found.truncate(MOST);
+                self.search.results = found;
             }
         }
         self.refresh_rows();
@@ -226,6 +241,48 @@ impl Explorer {
                 && (!query.words.trim().is_empty() || query.has_filters()))
     }
 
+    /// Keeps the index up to date: inotify on every folder in it, the changes kept beside it,
+    /// and the results made again when something changes while they show.
+    fn watch_index(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.search.index.clone() else { return };
+        if let Some(stop) = self.search.live_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.search.live_stop = Some(stop.clone());
+        let (live, news) = (self.search.live.clone(), self.search.live_news.clone());
+        let root = std::env::home_dir().unwrap_or_else(|| "/".into());
+        let hidden = self.settings.show_hidden;
+        wayplorer_index::watch(&index, root, hidden, stop.clone(), move |changes| {
+            live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).apply(changes);
+            news.store(true, Ordering::Relaxed);
+        })
+        .ok();
+        let news = self.search.live_news.clone();
+        cx.spawn(async move |this, cx| {
+            while !stop.load(Ordering::Relaxed) {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                if !news.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                let going = this.update(cx, |this, cx| {
+                    // Results from the index showing: made again with what changed.
+                    if this.search.inside.is_none() && this.showing_results() {
+                        let (query, selected) = (this.search.query.clone(), this.search.selected_result);
+                        this.set_query(query, cx);
+                        if let Some(at) = selected.filter(|at| *at < this.search.results.len()) {
+                            this.select_result(at);
+                        }
+                    }
+                });
+                if going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Loads the kept index, then builds it again in the background, when indexing is on.
     pub(super) fn start_indexing(&mut self, cx: &mut Context<Self>) {
         if !self.settings.indexing || self.search.building.is_some() {
@@ -267,6 +324,10 @@ impl Explorer {
                 this.search.building = None;
                 if !stop.load(Ordering::Relaxed) {
                     this.search.index = Some(Arc::new(fresh));
+                    // The fresh index has what had changed; watched from it now.
+                    *this.search.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Default::default();
+                    this.watch_index(cx);
                     let query = this.search.query.clone();
                     this.set_query(query, cx);
                 }
@@ -300,6 +361,9 @@ impl Explorer {
             self.start_indexing(cx);
         } else {
             if let Some((_, stop)) = self.search.building.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(stop) = self.search.live_stop.take() {
                 stop.store(true, Ordering::Relaxed);
             }
             self.search.index = None;
