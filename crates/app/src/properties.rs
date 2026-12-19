@@ -30,7 +30,8 @@ pub enum Of {
 
 /// Opens a properties window for `of`, at the window zoom `zoom`, as the explorer's.
 pub fn open(of: Of, zoom: f32, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(400. * zoom), px(540. * zoom)), cx);
+    // 539 by 601 screen pixels at 150%, as it looks best.
+    let bounds = Bounds::centered(None, size(px(359. * zoom), px(401. * zoom)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
