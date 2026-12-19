@@ -208,7 +208,7 @@ mod tests {
         assert!(volume(true, Some("/run/media/me/STICK")).can_format());
         assert!(!volume(false, None).can_format());
         assert!(!volume(true, Some("/")).can_format());
-        assert!(!volume(true, Some("/mnt/windows")).can_format());
+        assert!(!volume(true, Some("/mnt/data")).can_format());
         assert!(!volume(true, Some("/home")).can_format());
     }
 

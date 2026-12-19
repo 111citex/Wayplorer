@@ -171,7 +171,7 @@ MPL-2.0 (MIT, Apache-2.0, Zlib, BSD, MPL are fine; GPL and AGPL are not).
 - Middle click: open in a new tab. Right click: the menu.
 - A setting allows single click to open, for those who want it.
 
-### Sorting (from IDEA.md)
+### Sorting (from the original idea notes)
 
 Sort by several keys at once with draggable **sort chips**, each with its own direction. Keys
 that tie go first (folders first › type › size › name), since names are unique in a folder
@@ -241,7 +241,7 @@ first row and time to sorted; a fake mount that never answers must not block a f
 
 ## 5. Fast indexing and search
 
-Indexing is **optional, with a toggle** (IDEA.md). Off means no indexer runs at all, and search
+Indexing is **optional, with a toggle** (from the original idea notes). Off means no indexer runs at all, and search
 walks the current folder live instead.
 
 ### The index
@@ -413,7 +413,7 @@ file manager removes their copy only when we finished.
 - A tab dragged out of the tab bar makes a new window; dropped on another window's tab bar, it
   joins it.
 
-Risk *(check first, from IDEA.md)*: drags in and out under Hyprland: test with Firefox,
+Risk *(check first, from the original idea notes)*: drags in and out under Hyprland: test with Firefox,
 Chromium, Discord / Vesktop, Thunar / Nautilus and a GTK app before building on it (a spike
 early in milestone 2).
 
@@ -544,7 +544,7 @@ SaveFile with filters, choices, `multiple` and `directory`, and checks the resul
 
 ## 12. Settings
 
-Everything is a toggle (IDEA.md). Grouped like this *(suggested)*:
+Everything is a toggle (from the original idea notes). Grouped like this *(suggested)*:
 
 - **General:** open new windows in (Home / last folder), restore tabs, single or double click
   to open, show hidden files, show file extensions, confirm before deleting.

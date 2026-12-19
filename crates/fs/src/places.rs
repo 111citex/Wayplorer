@@ -265,12 +265,12 @@ XDG_PUBLICSHARE_DIR="$HOME/"
 22 1 259:2 / / rw,noatime shared:1 - ext4 /dev/nvme0n1p2 rw
 23 22 0:21 / /proc rw shared:5 - proc proc rw
 24 22 259:1 / /boot rw shared:2 - vfat /dev/nvme0n1p1 rw
-25 22 259:3 / /mnt/windows rw shared:3 - ntfs3 /dev/nvme1n1p3 rw
+25 22 259:3 / /mnt/data rw shared:3 - ntfs3 /dev/nvme1n1p3 rw
 26 22 8:1 / /run/media/me/My\\040Stick rw shared:4 - exfat /dev/sda1 rw
 27 22 0:50 / /home/me/nas rw shared:6 - nfs4 nas:/share rw
 28 22 0:30 / /tmp rw shared:7 - tmpfs tmpfs rw
-29 22 259:3 / /mnt/windows rw shared:3 - ntfs3 /dev/nvme1n1p3 rw";
-        let labels = HashMap::from([(PathBuf::from("/dev/nvme1n1p3"), "Windows".to_string())]);
+29 22 259:3 / /mnt/data rw shared:3 - ntfs3 /dev/nvme1n1p3 rw";
+        let labels = HashMap::from([(PathBuf::from("/dev/nvme1n1p3"), "Data".to_string())]);
         let drives = parse_mounts(info, &labels);
         let shown: Vec<(&str, &Path, bool)> = drives
             .iter()
@@ -280,7 +280,7 @@ XDG_PUBLICSHARE_DIR="$HOME/"
             shown,
             [
                 ("File System", Path::new("/"), false),
-                ("Windows", Path::new("/mnt/windows"), false),
+                ("Data", Path::new("/mnt/data"), false),
                 ("My Stick", Path::new("/run/media/me/My Stick"), false),
                 ("nas", Path::new("/home/me/nas"), true),
             ]

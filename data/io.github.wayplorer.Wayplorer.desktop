@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=File Manager
+Comment=Wayplorer: browse your files
+Keywords=Wayplorer;explorer;folders;
+Exec=wayplorer %U
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=wayplorer
+StartupNotify=true
