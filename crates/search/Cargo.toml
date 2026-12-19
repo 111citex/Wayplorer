@@ -1,0 +1,17 @@
+[package]
+name = "wayplorer-search"
+description = "Search queries with filters, and searching inside files with ripgrep's engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wayplorer-mime.workspace = true
+grep-searcher = "0.1"
+grep-regex = "0.1"
+ignore = "0.4"
+jiff = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

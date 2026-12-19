@@ -17,6 +17,7 @@ jiff = "0.2"
 zbus = "5"
 futures = "0.3"
 wayplorer-mime.workspace = true
+wayplorer-search.workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 # Looking inside ZIP files for the preview, and taking files out of them.

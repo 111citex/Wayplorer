@@ -1,9 +1,15 @@
 //! Searching: the box in the toolbar filters the folder shown as you type, and with indexing
-//! on, finds names across all your files from the index, best matches first.
+//! on, finds names across all your files from the index, best matches first. Filters typed
+//! beside the words (`size:>10MB`, `type:image`, … see `wayplorer_search`), or picked from the
+//! filter button, narrow either; `content:` looks inside the files under the folder instead.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use wayplorer_index::{Found, Index};
+use wayplorer_search::{Hit, Kind as FindKind, Query};
 
 /// The most results shown from the index.
 const MOST: usize = 500;
@@ -17,6 +23,24 @@ pub(super) struct SearchState {
     /// While it's being built: how many entries it has found so far, and how to stop it.
     building: Option<(Arc<AtomicUsize>, Arc<AtomicBool>)>,
     pub(super) selected_result: Option<usize>,
+    /// The query, read.
+    pub(super) parsed: Query,
+    /// For a search inside files: the line each result has the text on, beside `results`.
+    pub(super) lines: Vec<SharedString>,
+    /// A search inside files, going on or done.
+    pub(super) inside: Option<InsideRun>,
+    /// Counts the queries, so a search answering an older one is dropped.
+    generation: u64,
+}
+
+/// A search inside files: under which folder, how to stop it, how many files it's looked in,
+/// what it's found so far, and whether it's done.
+pub(super) struct InsideRun {
+    folder: PathBuf,
+    stop: Arc<AtomicBool>,
+    looked: Arc<AtomicUsize>,
+    found: Arc<Mutex<Vec<Hit>>>,
+    done: Arc<AtomicBool>,
 }
 
 impl Explorer {
@@ -50,15 +74,112 @@ impl Explorer {
 
     pub(super) fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.search.query = query;
+        self.search.parsed = Query::parse(&self.search.query);
         self.search.selected_result = None;
-        self.search.results = match (&self.search.index, self.settings.indexing) {
-            (Some(index), true) if !self.search.query.trim().is_empty() => {
-                index.search(&self.search.query, MOST)
+        self.search.generation += 1;
+        if let Some(run) = self.search.inside.take() {
+            run.stop.store(true, Ordering::Relaxed);
+        }
+        self.search.results.clear();
+        self.search.lines.clear();
+        let parsed = self.search.parsed.clone();
+        let wanted = !parsed.words.trim().is_empty() || parsed.has_filters();
+        if parsed.content.is_some() {
+            self.search_inside(cx);
+        } else if let (Some(index), true) = (self.search.index.clone(), self.settings.indexing)
+            && wanted
+        {
+            if parsed.has_filters() {
+                // Filters may need each file's size or date: off the window's thread.
+                let generation = self.search.generation;
+                cx.spawn(async move |this, cx| {
+                    let found = cx
+                        .background_executor()
+                        .spawn(async move {
+                            index.search_where(&parsed.words, MOST, |found| {
+                                parsed.matches_path(&found.path, found.folder)
+                            })
+                        })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if this.search.generation == generation {
+                            this.search.results = found;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            } else {
+                self.search.results = index.search(&parsed.words, MOST);
             }
-            _ => Vec::new(),
-        };
+        }
         self.refresh_rows();
         cx.notify();
+    }
+
+    /// Sets the search box's text, as if typed.
+    pub(super) fn set_search_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_field.update(cx, |field, cx| field.set_text(&text, cx));
+        self.set_query(text, cx);
+        self.search_field.update(cx, |field, cx| field.focus(window, cx));
+    }
+
+    /// Looks inside the files under the folder for the `content:` text, a moment after the
+    /// typing stops, showing what's found as it's found.
+    fn search_inside(&mut self, cx: &mut Context<Self>) {
+        let run = InsideRun {
+            folder: self.path.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            looked: Arc::new(AtomicUsize::new(0)),
+            found: Arc::new(Mutex::new(Vec::new())),
+            done: Arc::new(AtomicBool::new(false)),
+        };
+        let (stop, looked, found, done) =
+            (run.stop.clone(), run.looked.clone(), run.found.clone(), run.done.clone());
+        self.search.inside = Some(run);
+        let (query, root, hidden) =
+            (self.search.parsed.clone(), self.path.clone(), self.settings.show_hidden);
+        let generation = self.search.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            {
+                let (stop, done) = (stop.clone(), done.clone());
+                std::thread::spawn(move || {
+                    wayplorer_search::search_contents(&root, &query, hidden, &stop, &looked, &found)
+                        .ok();
+                    done.store(true, Ordering::Relaxed);
+                });
+            }
+            // What's found shows as it comes.
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let going = this
+                    .update(cx, |this, cx| {
+                        if this.search.generation != generation {
+                            return false;
+                        }
+                        let finished = done.load(Ordering::Relaxed);
+                        if let Some(run) = &this.search.inside {
+                            let hits = run.found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            for hit in &hits[this.search.results.len().min(hits.len())..] {
+                                this.search.results.push(Found { path: hit.path.clone(), folder: false });
+                                this.search.lines.push(hit.line.clone().into());
+                            }
+                        }
+                        cx.notify();
+                        !finished
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -67,20 +188,27 @@ impl Explorer {
         window.focus(&self.focus, cx);
     }
 
-    /// Whether the folder's entry passes the search box.
+    /// Whether the folder's entry fails the search box: its words and filters.
     pub(super) fn search_hides(&self, entry: &Entry) -> bool {
-        let query = self.search.query.trim();
+        let query = &self.search.parsed;
         !query.is_empty()
-            && !entry
-                .name
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(&query.to_lowercase())
+            && !query.matches(
+                &entry.name.to_string_lossy(),
+                entry.is_folder(),
+                entry
+                    .meta
+                    .as_ref()
+                    .map(|meta| (meta.size, meta.modified.unwrap_or(std::time::UNIX_EPOCH))),
+            )
     }
 
-    /// Whether the index's results are shown, instead of the folder.
+    /// Whether results are shown, instead of the folder: from inside files, or from the index.
     pub(super) fn showing_results(&self) -> bool {
-        self.settings.indexing && !self.search.query.trim().is_empty() && self.search.index.is_some()
+        let query = &self.search.parsed;
+        self.search.inside.is_some()
+            || (self.settings.indexing
+                && self.search.index.is_some()
+                && (!query.words.trim().is_empty() || query.has_filters()))
     }
 
     /// Loads the kept index, then builds it again in the background, when indexing is on.
@@ -166,8 +294,13 @@ impl Explorer {
         cx.notify();
     }
 
-    /// The status of indexing, for the status bar.
+    /// The status of searching inside files, or else of indexing, for the status bar.
     pub(super) fn indexing_status(&self) -> Option<String> {
+        if let Some(run) = &self.search.inside
+            && !run.done.load(Ordering::Relaxed)
+        {
+            return Some(format!("Looking inside files… {} so far", run.looked.load(Ordering::Relaxed)));
+        }
         let (counted, _) = self.search.building.as_ref()?;
         Some(format!("Indexing… {} found", counted.load(Ordering::Relaxed)))
     }
@@ -198,6 +331,15 @@ impl Explorer {
         let mut page = theme.label;
         page.alpha = 0.2;
         let count = self.search.results.len();
+        let inside = self.search.inside.as_ref().map(|run| {
+            (
+                run.done.load(Ordering::Relaxed),
+                display_name(&run.folder).into_owned(),
+                self.search.parsed.content.clone().unwrap_or_default(),
+            )
+        });
+        let row_height = if inside.is_some() { 44. } else { 30. };
+        let asked = self.search.query.trim().to_string();
         div()
             .size_full()
             .flex()
@@ -208,12 +350,22 @@ impl Explorer {
                     .py_1p5()
                     .text_size(px(12.))
                     .text_color(secondary)
-                    .child(if count == 0 {
-                        format!("Nothing called “{}” in your files", self.search.query.trim())
-                    } else if count >= MOST {
-                        format!("The best {MOST} for “{}” in your files", self.search.query.trim())
-                    } else {
-                        format!("{count} found in your files")
+                    .child(match &inside {
+                        Some((false, folder, text)) => {
+                            format!("Looking inside the files in {folder} for “{text}”… {count} found")
+                        }
+                        Some((true, folder, text)) if count == 0 => {
+                            format!("No file in {folder} has “{text}” in it")
+                        }
+                        Some((true, folder, text)) if count >= wayplorer_search::MOST_HITS => {
+                            format!("The first {count} files in {folder} with “{text}” in them")
+                        }
+                        Some((true, folder, text)) => {
+                            format!("{count} files in {folder} have “{text}” in them")
+                        }
+                        None if count == 0 => format!("Nothing for “{asked}” in your files"),
+                        None if count >= MOST => format!("The best {MOST} for “{asked}” in your files"),
+                        None => format!("{count} found in your files"),
                     }),
             )
             .child(
@@ -235,6 +387,7 @@ impl Explorer {
                                     .parent()
                                     .map(|folder| folder.to_string_lossy().into_owned())
                                     .unwrap_or_default();
+                                let line = this.search.lines.get(at).cloned();
                                 Some(
                                     div()
                                         .id(("result", at))
@@ -242,7 +395,7 @@ impl Explorer {
                                         .items_center()
                                         .gap_2()
                                         .w_full()
-                                        .h(px(30.))
+                                        .h(px(row_height))
                                         .px_2()
                                         .rounded(px(6.))
                                         .rounded_smoothing(1.)
@@ -263,15 +416,37 @@ impl Explorer {
                                                 selected.then_some(on_accent),
                                             )
                                         })
-                                        .child(div().flex_none().max_w(px(320.)).truncate().child(name))
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .text_color(if selected { on_accent } else { secondary })
-                                                .child(folder),
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(div().flex_none().max_w(px(320.)).truncate().child(name))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(12.))
+                                                                .text_color(if selected { on_accent } else { secondary })
+                                                                .child(folder),
+                                                        ),
+                                                )
+                                                // The line the text is on, from a search inside files.
+                                                .children(line.map(|line| {
+                                                    div()
+                                                        .truncate()
+                                                        .font_family("Noto Sans Mono")
+                                                        .text_size(px(11.5))
+                                                        .text_color(if selected { on_accent } else { secondary })
+                                                        .child(line)
+                                                })),
                                         )
                                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                             this.search.selected_result = Some(at);
@@ -289,5 +464,173 @@ impl Explorer {
                 .flex_1()
                 .px_1(),
             )
+    }
+}
+
+impl Explorer {
+    /// The filter button's panel: what to look for inside files, and chips for dates, sizes,
+    /// kinds and the folder's own extensions. Each chip types its filter into the search box,
+    /// or takes it out, so what's asked is always there to read and change.
+    pub(super) fn filter_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use wayplorer_search::{toggled, toggled_in_list, value_of, with_value, without_filters};
+        let theme = cx.theme();
+        let (control, hover, accent, on_accent, secondary) = (
+            theme.control,
+            theme.control_hover,
+            theme.accent,
+            theme.on_accent,
+            theme.secondary_label,
+        );
+        let text = self.search.query.clone();
+        let parsed = &self.search.parsed;
+        let chip = |id: String, label: String, on: bool, next: String| {
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px_2p5()
+                .rounded(px(12.))
+                .rounded_smoothing(1.)
+                .cursor_pointer()
+                .text_size(px(12.))
+                .when(on, |this| this.bg(accent).text_color(on_accent))
+                .when(!on, |this| {
+                    this.bg(control)
+                        .hover_style(move |style| style.bg(hover))
+                        .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_search_text(next.clone(), window, cx)
+                }))
+        };
+        let heading = |title: &'static str| {
+            div()
+                .text_size(px(11.))
+                .font_weight(waykit::FontWeight::SEMIBOLD)
+                .text_color(secondary)
+                .child(title)
+        };
+        let chips = || div().flex().flex_wrap().gap_1p5();
+
+        let inside = value_of(&text, "content").is_some();
+        let dates = [("Today", "today"), ("This week", "week"), ("This month", "month"), ("This year", "year")];
+        let sizes = [
+            ("> 1 MB", ">1MB"),
+            ("> 100 MB", ">100MB"),
+            ("> 1 GB", ">1GB"),
+            ("< 100 KB", "<100KB"),
+            ("< 1 MB", "<1MB"),
+        ];
+        // The folder's most common extensions.
+        let mut counts: std::collections::HashMap<String, usize> = Default::default();
+        for entry in self.entries.iter() {
+            if !entry.is_folder()
+                && let Some((_, extension)) = entry.name.to_string_lossy().rsplit_once('.')
+                && !extension.is_empty()
+                && extension.len() <= 8
+            {
+                *counts.entry(extension.to_lowercase()).or_default() += 1;
+            }
+        }
+        let mut extensions: Vec<(String, usize)> = counts.into_iter().collect();
+        extensions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        extensions.truncate(10);
+        let filtered = parsed.has_filters() || inside;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(div().font_weight(waykit::FontWeight::SEMIBOLD).child("Search filters"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child("Look inside files")
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(secondary)
+                                    .child("In this folder and the ones in it"),
+                            ),
+                    )
+                    .child(Toggle::new("look-inside", inside).size(ButtonSize::Mini).on_change({
+                        let this = cx.entity().downgrade();
+                        let text = text.clone();
+                        move |on, window, cx| {
+                            let next = with_value(&text, "content", on.then_some(""));
+                            this.update(cx, |this, cx| this.set_search_text(next, window, cx)).ok();
+                        }
+                    })),
+            )
+            .child(heading("Modified"))
+            .child(chips().children(dates.into_iter().map(|(label, value)| {
+                chip(
+                    format!("date-{value}"),
+                    label.into(),
+                    wayplorer_search::has_value(&text, "modified", value),
+                    toggled(&text, "modified", value),
+                )
+            })))
+            .child(heading("Size"))
+            .child(chips().children(sizes.into_iter().map(|(label, value)| {
+                chip(
+                    format!("size-{value}"),
+                    label.into(),
+                    wayplorer_search::has_value(&text, "size", value),
+                    toggled(&text, "size", value),
+                )
+            })))
+            .child(heading("Kind"))
+            .child(chips().children(FindKind::ALL.into_iter().map(|(kind, name)| {
+                let mut label = name.to_string();
+                label[..1].make_ascii_uppercase();
+                chip(
+                    format!("kind-{name}"),
+                    label,
+                    parsed.kinds.contains(&kind),
+                    toggled_in_list(&text, "type", name),
+                )
+            })))
+            .when(!extensions.is_empty(), |this| {
+                this.child(heading("Extension")).child(chips().children(extensions.into_iter().map(
+                    |(extension, _)| {
+                        chip(
+                            format!("ext-{extension}"),
+                            format!(".{extension}"),
+                            parsed.extensions.contains(&extension),
+                            toggled_in_list(&text, "ext", &extension),
+                        )
+                    },
+                )))
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(secondary)
+                    .child(
+                        "Or type them: content:some words, size:>10MB, modified:>2026-01-01, \
+                         modified:<7d, type:code, ext:rs",
+                    ),
+            )
+            .when(filtered, |this| {
+                let words = without_filters(&text);
+                this.child(
+                    Button::new("clear-filters", "Clear filters")
+                        .size(ButtonSize::Small)
+                        .full_width(true)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_search_text(words.clone(), window, cx)
+                        })),
+                )
+            })
     }
 }

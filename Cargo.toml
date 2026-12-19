@@ -14,6 +14,7 @@ wayplorer-fs = { path = "crates/fs" }
 wayplorer-index = { path = "crates/index" }
 wayplorer-thumbs = { path = "crates/thumbs" }
 wayplorer-mime = { path = "crates/mime" }
+wayplorer-search = { path = "crates/search" }
 wayplorer-portal = { path = "crates/portal" }
 rayon = "1"
 tempfile = "3"

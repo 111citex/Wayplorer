@@ -98,6 +98,7 @@ enum Panel {
     View,
     Sort,
     Settings,
+    Filter,
 }
 
 /// What's being dragged to a new size.
@@ -455,9 +456,8 @@ impl Explorer {
             self.keep_selected.clear();
             self.thumb_queue.clear();
             if !self.search.query.is_empty() {
-                self.search.query.clear();
-                self.search.results.clear();
                 self.search_field.update(cx, |field, cx| field.clear(cx));
+                self.set_query(String::new(), cx);
             }
             if self.thumbs.len() > 4_000 {
                 self.thumbs.clear();
@@ -1162,7 +1162,8 @@ impl Explorer {
                     .when(self.editing_address, |this| this.child(self.address.clone()))
                     .when(!self.editing_address, |this| this.child(self.breadcrumbs(cx))),
             )
-            .child(div().w(px(200.)).flex_none().child(self.search_field.clone()))
+            .child(div().w(px(220.)).flex_none().child(self.search_field.clone()))
+            .child(self.panel_button(Panel::Filter, icons::FILTER, "Search filters", cx))
             .child(self.panel_button(Panel::View, icons::VIEW, "View", cx))
             .child(self.panel_button(Panel::Sort, icons::SORT, "Sort", cx))
             .child(self.panel_button(Panel::Settings, icons::COG, "Settings", cx))
@@ -1240,7 +1241,12 @@ impl Explorer {
             Panel::View => "view-button",
             Panel::Sort => "sort-button",
             Panel::Settings => "settings-button",
+            Panel::Filter => "filter-button",
         };
+        // A filter in use shows as a dot on its button.
+        let marked = panel == Panel::Filter
+            && (self.search.parsed.has_filters() || self.search.parsed.content.is_some());
+        let accent = cx.theme().accent;
         let open = self.panel == Some(panel);
         div()
             .relative()
@@ -1250,6 +1256,17 @@ impl Explorer {
                     .size(ButtonSize::Small)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(panel, cx))),
             )
+            .when(marked, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(2.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(accent),
+                )
+            })
             .when(open, |this| {
                 this.child(match panel {
                     Panel::View => self.view_menu(cx).into_any_element(),
@@ -1259,6 +1276,10 @@ impl Explorer {
                     }
                     Panel::Settings => {
                         let content = self.settings_panel(cx).into_any_element();
+                        self.popover(content, cx).into_any_element()
+                    }
+                    Panel::Filter => {
+                        let content = self.filter_panel(cx).into_any_element();
                         self.popover(content, cx).into_any_element()
                     }
                 })
@@ -2882,12 +2903,18 @@ impl Explorer {
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
+                let (.., old_width, _) = area.get();
                 area.set((
                     f32::from(bounds.origin.x),
                     f32::from(bounds.origin.y),
                     f32::from(bounds.size.width),
                     f32::from(bounds.size.height),
                 ));
+                // How far the files go sideways is worked out from this width while drawing:
+                // when it changes (the first frame, a resize, the preview opening), draw again.
+                if (old_width - f32::from(bounds.size.width)).abs() > 0.5 {
+                    window.refresh();
+                }
                 let watched = this.clone();
                 let sideways_watch = this.clone();
                 // Shift + wheel, or a sideways swipe, moves the files sideways. The plain

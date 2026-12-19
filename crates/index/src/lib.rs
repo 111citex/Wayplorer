@@ -74,6 +74,33 @@ impl Index {
         index
     }
 
+    /// Like [`Index::search`], keeping only the entries `keep` passes, on every core, in the
+    /// same order. With no `query`, every entry `keep` passes, shortest paths first.
+    pub fn search_where(
+        &self,
+        query: &str,
+        most: usize,
+        keep: impl Fn(&Found) -> bool + Sync,
+    ) -> Vec<Found> {
+        let mut kept: Vec<Found> = if query.trim().is_empty() {
+            (0..self.paths.len())
+                .into_par_iter()
+                .map(|at| Found { path: self.paths[at].clone(), folder: self.folders[at] })
+                .filter(|found| keep(found))
+                .collect()
+        } else {
+            self.search(query, usize::MAX)
+                .into_par_iter()
+                .filter(|found| keep(found))
+                .collect()
+        };
+        if query.trim().is_empty() {
+            kept.sort_by_key(|found| found.path.as_os_str().len());
+        }
+        kept.truncate(most);
+        kept
+    }
+
     /// The entries whose names have `query` in them, ignoring case, best first: the whole
     /// name, then names starting with it, then names with a word starting with it, then the
     /// rest; shorter paths first within each. At most `most`.
