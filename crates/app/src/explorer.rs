@@ -38,6 +38,7 @@ use wayplorer_fs::{
     FolderWatch, list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
 };
 
+mod band;
 mod dialogs;
 mod dnd;
 mod menu;
@@ -206,6 +207,10 @@ pub struct Explorer {
     side_drag: Option<(f32, f32)>,
     /// Where the files' area was last drawn: left, top, width, height.
     files_area: Rc<Shared<(f32, f32, f32, f32)>>,
+    /// The list's own area (below the column headings), as last drawn.
+    items_area: Rc<Shared<(f32, f32, f32, f32)>>,
+    /// A box being dragged out to select.
+    band: Option<band::Band>,
     /// What the preview shows, by its path.
     preview_for: Option<PathBuf>,
     /// While a zoomed preview is dragged: where the drag began, and the content's place then.
@@ -360,6 +365,8 @@ impl Explorer {
             side_max: 0.,
             side_drag: None,
             files_area: Rc::default(),
+            items_area: Rc::default(),
+            band: None,
             preview_for: None,
             panning: None,
             stage: Rc::default(),
@@ -938,6 +945,11 @@ impl Explorer {
     fn clicked(&mut self, at: u32, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The click is the item's, not the empty space's around it.
         cx.stop_propagation();
+        // A box dragged out and let go over an item: not a click on it.
+        if self.band.take().is_some_and(|band| band.moved) {
+            cx.notify();
+            return;
+        }
         window.focus(&self.focus, cx);
         let keys = event.modifiers();
         let plain = !keys.shift && !keys.control;
@@ -3609,8 +3621,10 @@ impl Render for Explorer {
             None if self.view.is_details() => self.details(cx).into_any_element(),
             None => self.icons(cx).into_any_element(),
         };
-        let dragging =
-            self.resizing.is_some() || self.panning.is_some() || self.side_drag.is_some();
+        let dragging = self.resizing.is_some()
+            || self.panning.is_some()
+            || self.side_drag.is_some()
+            || self.band.is_some();
         let details = self.view.is_details() && !self.rows.is_empty() && !results;
         let header = details.then(|| self.header(cx));
         let preview = preview_shown.then(|| {
@@ -3661,10 +3675,14 @@ impl Render for Explorer {
                         }
                         this.panning = None;
                         this.side_drag = None;
+                        this.band = None;
                         cx.notify();
                         return;
                     }
-                    if let Some((from, start)) = this.side_drag {
+                    if this.band.is_some() {
+                        let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
+                        this.band_move(x, y, cx);
+                    } else if let Some((from, start)) = this.side_drag {
                         let (.., width, _) = this.files_area.get();
                         let track = (width - 16.).max(1.);
                         let moved = f32::from(event.position.x) - from;
@@ -3690,6 +3708,10 @@ impl Render for Explorer {
                         }
                         this.panning = None;
                         this.side_drag = None;
+                        // A box let go outside the list ends here; inside, its click ends it.
+                        if this.band.as_ref().is_some_and(|band| !band.moved) {
+                            this.band = None;
+                        }
                         cx.notify();
                     }),
                 )
@@ -3743,6 +3765,11 @@ impl Render for Explorer {
                                             // A click on empty space lets go of the selection.
                                             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                                                 let keys = event.modifiers();
+                                                // The end of a box dragged out isn't a click.
+                                                if this.band.take().is_some_and(|band| band.moved) {
+                                                    cx.notify();
+                                                    return;
+                                                }
                                                 if !keys.control && !keys.shift && !this.selected.is_empty() {
                                                     this.selected.clear();
                                                     this.cursor = None;
@@ -3764,10 +3791,34 @@ impl Render for Explorer {
                                                     },
                                                 ),
                                             )
+                                            // On empty space, a press starts a box to select with.
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                                    this.band_down(event, cx)
+                                                }),
+                                            )
                                             .relative()
                                             .flex_1()
                                             .min_h_0()
-                                            .child(items),
+                                            .child(items)
+                                            .children(self.band_view(cx))
+                                            .child({
+                                                let area = self.items_area.clone();
+                                                canvas(
+                                                    |_, _, _| (),
+                                                    move |bounds, (), _, _| {
+                                                        area.set((
+                                                            f32::from(bounds.origin.x),
+                                                            f32::from(bounds.origin.y),
+                                                            f32::from(bounds.size.width),
+                                                            f32::from(bounds.size.height),
+                                                        ));
+                                                    },
+                                                )
+                                                .absolute()
+                                                .inset_0()
+                                            }),
                                     ),
                             )
                             .child(self.scroll_bar(details, cx))
