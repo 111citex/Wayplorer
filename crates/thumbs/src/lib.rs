@@ -413,3 +413,64 @@ mod tests {
         assert_eq!(Size::for_pixels(2000.), Size::XXLarge);
     }
 }
+
+/// Pictures from through a video, for scrubbing over its thumbnail: `count` of them, evenly
+/// spread (5% to 95% in), `pixels` on their longer side, made with ffmpegthumbnailer all at once
+/// and kept in the session's runtime folder. Blocks: call it off the window's thread. Missing
+/// pictures (a video too short, or no ffmpegthumbnailer) are left out.
+pub fn video_frames(path: &Path, count: usize, pixels: u32) -> Vec<PathBuf> {
+    let changed = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs());
+    let folder = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wayplorer/scrub")
+        .join(md5_hex(&format!("{}\n{changed}\n{pixels}", path.display())));
+    if std::fs::create_dir_all(&folder).is_err() {
+        return Vec::new();
+    }
+    let frames: Vec<(usize, PathBuf)> =
+        (0..count).map(|at| (at, folder.join(format!("{at}.png")))).collect();
+    std::thread::scope(|scope| {
+        for (at, frame) in &frames {
+            if frame.exists() {
+                continue;
+            }
+            let percent = 5 + at * 90 / count.saturating_sub(1).max(1);
+            scope.spawn(move || {
+                let part = frame.with_extension("part.png");
+                let made = std::process::Command::new("ffmpegthumbnailer")
+                    .arg("-i")
+                    .arg(path)
+                    .arg("-o")
+                    .arg(&part)
+                    .args(["-s", &pixels.to_string(), "-t", &format!("{percent}%"), "-c", "png"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if made {
+                    std::fs::rename(&part, frame).ok();
+                }
+            });
+        }
+    });
+    frames.into_iter().map(|(_, frame)| frame).filter(|frame| frame.exists()).collect()
+}
+
+/// How long scrubbing pictures take for a real video: `SCRUB_FILE=video.mp4 cargo test -p
+/// wayplorer-thumbs scrub -- --ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn scrub_frames_are_made() {
+    let Some(file) = std::env::var_os("SCRUB_FILE") else { return };
+    let started = std::time::Instant::now();
+    let frames = video_frames(Path::new(&file), 8, 256);
+    eprintln!("{} pictures in {:?}", frames.len(), started.elapsed());
+    assert_eq!(frames.len(), 8);
+}

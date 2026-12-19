@@ -39,6 +39,7 @@ use wayplorer_fs::{
 };
 
 mod band;
+mod scrub;
 mod dialogs;
 mod disks;
 mod dnd;
@@ -212,6 +213,11 @@ pub struct Explorer {
     items_area: Rc<Shared<(f32, f32, f32, f32)>>,
     /// A box being dragged out to select.
     band: Option<band::Band>,
+    /// The video being scrubbed over in the grid, and which of its pictures shows; each video's
+    /// pictures (empty while they're made); where each video's item is, across.
+    scrub: Option<(u32, usize)>,
+    scrub_frames: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+    scrub_bounds: Rc<std::cell::RefCell<std::collections::HashMap<u32, (f32, f32)>>>,
     /// What the preview shows, by its path.
     preview_for: Option<PathBuf>,
     /// While a zoomed preview is dragged: where the drag began, and the content's place then.
@@ -371,6 +377,9 @@ impl Explorer {
             files_area: Rc::default(),
             items_area: Rc::default(),
             band: None,
+            scrub: None,
+            scrub_frames: Default::default(),
+            scrub_bounds: Rc::default(),
             preview_for: None,
             panning: None,
             stage: Rc::default(),
@@ -3260,6 +3269,15 @@ impl Explorer {
                                 .and_then(|path| this.thumb_for(path, pixels, cx));
                                 let entry = &this.entries[at as usize];
                                 let folder = entry.is_folder();
+                                // A video's thumbnail scrubs through it under the pointer.
+                                let video = preview && !folder && FileKind::of(&entry.name) == FileKind::Video;
+                                let thumb = this
+                                    .scrub
+                                    .filter(|(on, _)| *on == at)
+                                    .and_then(|(_, frame)| {
+                                        this.scrub_frames.get(&this.path.join(&entry.name))?.get(frame).cloned()
+                                    })
+                                    .or(thumb);
                                 let selected = this.selected.contains(&at);
                                 let (label, icon) = if selected {
                                     (on_accent, on_accent)
@@ -3285,6 +3303,7 @@ impl Explorer {
 .when(!selected, |this| this.hover_style(move |style| style.bg(hover)))
                                     
                                     .when(entry.hidden, |this| this.opacity(0.6))
+                                    .when(video, |element| this.scrubbing(element, at, cx))
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
                                             this.clicked(at, event, window, cx)
