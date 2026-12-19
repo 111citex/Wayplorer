@@ -206,7 +206,8 @@ pub struct Explorer {
     side_drag: Option<(f32, f32)>,
     /// Where the files' area was last drawn: left, top, width, height.
     files_area: Rc<Shared<(f32, f32, f32, f32)>>,
-    preview_for: Option<u32>,
+    /// What the preview shows, by its path.
+    preview_for: Option<PathBuf>,
     /// While a zoomed preview is dragged: where the drag began, and the content's place then.
     panning: Option<((f32, f32), (f32, f32))>,
     /// Where the preview's stage was last drawn: left, top, width, height.
@@ -226,6 +227,8 @@ pub struct Explorer {
     generation: u64,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// Where the search results are scrolled to.
+    results_scroll: UniformListScrollHandle,
     /// Where the sidebar, the preview panel, and an archive's or text's preview are scrolled to.
     sidebar_scroll: ScrollHandle,
     popover_scroll: ScrollHandle,
@@ -292,6 +295,7 @@ pub struct Explorer {
     /// The video in the preview, while one is selected: its file, and its player and controls.
     preview_video: Option<(PathBuf, Entity<VideoControls>)>,
     _address_events: Subscription,
+    _address_blur: Subscription,
 }
 
 impl Explorer {
@@ -311,6 +315,18 @@ impl Explorer {
         // The same height as the path it replaces, and as the search beside it.
         let address = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Regular));
         let address_events = cx.subscribe_in(&address, window, Self::on_address_event);
+        // Escape, or a click anywhere else, leaves the typed path for the styled one.
+        let address_focus = address.read(cx).focus_handle(cx);
+        let address_blur = cx.on_blur(&address_focus, window, |this, window, cx| {
+            if this.editing_address {
+                this.editing_address = false;
+                // The keys come back to the files, unless something else took them.
+                if window.focused(cx).is_none() {
+                    window.focus(&this.focus, cx);
+                }
+                cx.notify();
+            }
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let settings = Settings::load();
@@ -355,6 +371,7 @@ impl Explorer {
             generation: 0,
             focus,
             scroll: UniformListScrollHandle::new(),
+            results_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             popover_scroll: ScrollHandle::new(),
             viewport_height: 800.,
@@ -401,6 +418,7 @@ impl Explorer {
             _spaces: Task::ready(()),
             preview_video: None,
             _address_events: address_events,
+            _address_blur: address_blur,
         };
         this.load(path, window, cx);
         this.read_drives(cx);
@@ -453,7 +471,9 @@ impl Explorer {
 
     /// Keeps `path` first among the folders last visited.
     fn remember_recent(&mut self, path: &Path) {
-        if self.picker.is_some() {
+        // The Trash has its own place in the sidebar.
+        let in_trash = wayplorer_fs::trash_files().parent().is_some_and(|trash| path.starts_with(trash));
+        if self.picker.is_some() || in_trash {
             return;
         }
         let recent = &mut self.settings.recent;
@@ -472,7 +492,8 @@ impl Explorer {
             .recent
             .iter()
             .filter(|path| {
-                path.as_os_str() != "/"
+                !wayplorer_fs::trash_files().parent().is_some_and(|trash| path.starts_with(trash))
+                    && path.as_os_str() != "/"
                     && !self.places.iter().any(|place| place.path == **path)
                     && !self.settings.pinned.contains(path)
                     && !self.drives.iter().any(|(drive, _)| drive.path == **path)
@@ -915,6 +936,8 @@ impl Explorer {
     /// An item was clicked: selects it, or opens it on a double click (or a single one, when
     /// the setting says so).
     fn clicked(&mut self, at: u32, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The click is the item's, not the empty space's around it.
+        cx.stop_propagation();
         window.focus(&self.focus, cx);
         let keys = event.modifiers();
         let plain = !keys.shift && !keys.control;
@@ -2031,9 +2054,24 @@ impl Explorer {
     fn preview_shown(&self) -> bool {
         match self.settings.preview {
             PreviewMode::Always => true,
-            PreviewMode::OnSelection => !self.selected.is_empty(),
+            PreviewMode::OnSelection => {
+                if self.showing_results() {
+                    self.search.result_entry.is_some()
+                } else {
+                    !self.selected.is_empty()
+                }
+            }
             PreviewMode::Never => false,
         }
+    }
+
+    /// What the preview shows: the selected search result while results show, else the one
+    /// selected item, when exactly one is. Its path, and its entry.
+    fn previewing(&self) -> Option<(PathBuf, &Entry)> {
+        if self.showing_results() {
+            return self.search.result_entry.as_ref().map(|(path, entry)| (path.clone(), entry));
+        }
+        self.only_selected().map(|entry| (self.path.join(&entry.name), entry))
     }
 
     /// The one selected file, when exactly one is.
@@ -2046,11 +2084,10 @@ impl Explorer {
     /// Makes a player for the selected video, keeps it while it stays selected, and lets go of
     /// it (stopping it) when something else is.
     fn update_preview_video(&mut self, cx: &mut Context<Self>) {
-        let showing = (self.selected.len() == 1)
-            .then(|| self.selected.first().copied())
-            .flatten();
-        if self.preview_for != showing {
-            self.preview_for = showing;
+        let showing = self.previewing().map(|(path, entry)| (path, entry.clone()));
+        let key = showing.as_ref().map(|(path, _)| path.clone());
+        if self.preview_for != key {
+            self.preview_for = key;
             self.preview_zoom = 1.;
             self.zoom_target = 1.;
             self.zoom_anchor = None;
@@ -2060,10 +2097,10 @@ impl Explorer {
         }
         let wanted = self
             .preview_shown()
-            .then(|| self.only_selected())
+            .then(|| self.previewing())
             .flatten()
-            .filter(|entry| !entry.is_folder() && FileKind::of(&entry.name) == FileKind::Video)
-            .map(|entry| (self.path.join(&entry.name), entry.name.clone()));
+            .filter(|(_, entry)| !entry.is_folder() && FileKind::of(&entry.name) == FileKind::Video)
+            .map(|(path, entry)| (path, entry.name.clone()));
         match wanted {
             Some((path, _)) if self.preview_video.as_ref().is_some_and(|(now, _)| *now == path) => {}
             Some((path, name)) => {
@@ -2082,19 +2119,18 @@ impl Explorer {
 
     /// Reads what's inside the selected file, off the window's thread: the start of a text
     /// file, or an archive's list of entries.
-    fn load_preview_content(&mut self, showing: Option<u32>, cx: &mut Context<Self>) {
+    fn load_preview_content(&mut self, showing: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
         self.preview_text = None;
         self.preview_archive = None;
         if let Some(pdf) = self.preview_pdf.take() {
             pdf.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self._preview_load = Task::ready(());
-        let Some(at) = showing else { return };
-        let entry = &self.entries[at as usize];
+        let Some((path, entry)) = showing else { return };
         if entry.is_folder() {
             return;
         }
-        let path = self.path.join(&entry.name);
+        let at = path.clone();
         let size = entry.meta.map_or(0, |meta| meta.size);
         if is_pdf(&entry.name) {
             self.load_pdf(at, path, cx);
@@ -2106,7 +2142,7 @@ impl Explorer {
                     .await
                     .map_err(|error| SharedString::from(error.to_string()));
                 this.update(cx, |this, cx| {
-                    if this.preview_for == Some(at) {
+                    if this.preview_for.as_ref() == Some(&at) {
                         // Only the outermost folders open at first: usually the one the
                         // archive was made from.
                         this.archive_open = listed
@@ -2136,7 +2172,7 @@ impl Explorer {
                     .spawn(async move { read_text_start(&path) })
                     .await;
                 this.update(cx, |this, cx| {
-                    if this.preview_for == Some(at) {
+                    if this.preview_for.as_ref() == Some(&at) {
                         this.preview_text = text.map(SharedString::from);
                         cx.notify();
                     }
@@ -2148,7 +2184,7 @@ impl Explorer {
 
     /// Draws the PDF's pages off the window's thread, showing each as it's done, about twice
     /// the panel's width for a sharp page on any screen.
-    fn load_pdf(&mut self, at: u32, path: PathBuf, cx: &mut Context<Self>) {
+    fn load_pdf(&mut self, at: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
         let preview = PdfPreview {
             pages: Vec::new(),
             count: None,
@@ -2175,7 +2211,7 @@ impl Explorer {
                 let drawn = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
                 let going = this
                     .update(cx, |this, cx| {
-                        if this.preview_for != Some(at) {
+                        if this.preview_for.as_ref() != Some(&at) {
                             return false;
                         }
                         let Some(pdf) = &mut this.preview_pdf else { return false };
@@ -2261,7 +2297,7 @@ impl Explorer {
         match self.settings.preview_style {
             PreviewStyle::ContentOnly => true,
             PreviewStyle::WithDetails => false,
-            PreviewStyle::Automatic => self.only_selected().is_some_and(|entry| {
+            PreviewStyle::Automatic => self.previewing().is_some_and(|(_, entry)| {
                 !entry.is_folder()
                     && (self.preview_video.is_some()
                         || is_picture(&entry.name)
@@ -2636,11 +2672,13 @@ impl Explorer {
             .flex_col()
             .gap_3();
         let big = (stage * 0.55).min(160.);
-        let selected: Vec<(u32, &Entry)> = self
-            .selected
-            .iter()
-            .map(|&at| (at, &self.entries[at as usize]))
-            .collect();
+        // While results show, the one selected stands in for the selection.
+        let selected: Vec<(u32, &Entry)> = if self.showing_results() {
+            self.search.result_entry.iter().map(|(_, entry)| (u32::MAX, entry)).collect()
+        } else {
+            self.selected.iter().map(|&at| (at, &self.entries[at as usize])).collect()
+        };
+        let shown_path = self.previewing().map(|(path, _)| path);
         match selected.as_slice() {
             [] => {
                 let count = self.rows.len();
@@ -2666,7 +2704,7 @@ impl Explorer {
                     })
             }
             [(_, entry)] => {
-                let path = self.path.join(&entry.name);
+                let path = shown_path.clone().unwrap_or_else(|| self.path.join(&entry.name));
                 let kind = FileKind::of(&entry.name);
                 let content = if let Some((_, controls)) = &self.preview_video {
                     div().size_full().child(controls.clone()).into_any_element()
@@ -2677,7 +2715,7 @@ impl Explorer {
                         .text_color(accent)
                         .into_any_element()
                 } else if kind == FileKind::Image && is_picture(&entry.name) {
-                    self.picture_stage(path, cx).into_any_element()
+                    self.picture_stage(path.clone(), cx).into_any_element()
                 } else if let Some(text) = self.preview_text.clone() {
                     self.text_view(text, cx)
                 } else if self.preview_archive.is_some() {
@@ -2697,7 +2735,10 @@ impl Explorer {
                         .when_some(meta.and_then(|meta| meta.modified), |this, modified| {
                             this.child(detail("Modified", format::date(modified)))
                         })
-                        .child(detail("Where", self.path.to_string_lossy().into_owned()))
+                        .child(detail(
+                            "Where",
+                            path.parent().unwrap_or(&self.path).to_string_lossy().into_owned(),
+                        ))
                 })
             }
             many => {
@@ -3217,7 +3258,12 @@ impl Explorer {
     /// while the pointer is on the bar itself, and while its thumb is dragged.
     fn scroll_bar(&self, below_header: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let handle = self.scroll.0.borrow().base_handle.clone();
+        // The results' own scroll while they show, else the folder's.
+        let handle = if self.showing_results() {
+            self.results_scroll.0.borrow().base_handle.clone()
+        } else {
+            self.scroll.0.borrow().base_handle.clone()
+        };
         div()
             .absolute()
             .top(px(if below_header { 32. } else { 4. }))
@@ -3506,7 +3552,8 @@ impl Render for Explorer {
         self.time_message(cx);
         self.viewport_height = f32::from(window.viewport_size().height);
         let preview_shown = self.preview_shown();
-        let sideways = self.settings.fit == Fit::ScrollSideways;
+        // Results always fit the width: they never scroll sideways.
+        let sideways = self.settings.fit == Fit::ScrollSideways && !self.showing_results();
 
         // How many items fit across a line of an Icons view, beside the sidebar and preview.
         let preview_room = if preview_shown {
@@ -3687,6 +3734,16 @@ impl Render for Explorer {
                                                 self.drop_target(element, self.path.clone(), false, false, cx)
                                             })
                                             .track_focus(&self.focus)
+                                            // A click on empty space lets go of the selection.
+                                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                                let keys = event.modifiers();
+                                                if !keys.control && !keys.shift && !this.selected.is_empty() {
+                                                    this.selected.clear();
+                                                    this.cursor = None;
+                                                    this.anchor = None;
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .on_mouse_down(
                                                 MouseButton::Right,
                                                 cx.listener(

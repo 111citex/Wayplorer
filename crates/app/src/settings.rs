@@ -254,6 +254,8 @@ pub struct Settings {
     pub thumbs_in_details: bool,
     /// Searching looks through every folder inside the one shown, not only in it.
     pub deep_search: bool,
+    /// Lines found inside files wrap, up to three, instead of being cut short.
+    pub wrap_results: bool,
     /// Keeps an index of all the user's files, for searching them all.
     pub indexing: bool,
     /// The terminal "Open Terminal Here" runs, if not the system's.
@@ -281,6 +283,7 @@ impl Default for Settings {
             recent: Vec::new(),
             thumbs_in_details: false,
             deep_search: true,
+            wrap_results: false,
             indexing: false,
             terminal: None,
             default_view: FolderView::default(),

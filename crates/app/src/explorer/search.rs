@@ -23,6 +23,8 @@ pub(super) struct SearchState {
     /// While it's being built: how many entries it has found so far, and how to stop it.
     building: Option<(Arc<AtomicUsize>, Arc<AtomicBool>)>,
     pub(super) selected_result: Option<usize>,
+    /// The selected result, as the preview reads it: its path, and an entry made for it.
+    pub(super) result_entry: Option<(PathBuf, Entry)>,
     /// The query, read.
     pub(super) parsed: Query,
     /// For a search inside files: the line each result has the text on, beside `results`.
@@ -62,7 +64,7 @@ impl Explorer {
                 // Enter goes to the first result.
                 TextAreaEvent::Submitted(_) => {
                     if !this.search.results.is_empty() {
-                        this.search.selected_result = Some(0);
+                        this.select_result(0);
                         this.open_result(0, window, cx);
                     } else {
                         window.focus(&this.focus, cx);
@@ -78,6 +80,7 @@ impl Explorer {
         self.search.query = query;
         self.search.parsed = Query::parse(&self.search.query);
         self.search.selected_result = None;
+        self.search.result_entry = None;
         self.search.generation += 1;
         if let Some(run) = self.search.inside.take() {
             run.stop.store(true, Ordering::Relaxed);
@@ -322,6 +325,26 @@ impl Explorer {
         Some(format!("Indexing… {} found", counted.load(Ordering::Relaxed)))
     }
 
+    /// Goes to the folder a result is in, with it selected.
+    pub(super) fn show_result_in_folder(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(found) = self.search.results.get(at).cloned() else { return };
+        let Some(folder) = found.path.parent().map(Path::to_path_buf) else { return };
+        self.clear_search(window, cx);
+        self.go(folder, window, cx);
+        self.keep_selected = found.path.file_name().map(ToOwned::to_owned).into_iter().collect();
+        self.reselect = found.path.file_name().map(ToOwned::to_owned);
+    }
+
+    /// Selects a result, for the preview to show it.
+    pub(super) fn select_result(&mut self, at: usize) {
+        self.search.selected_result = Some(at);
+        self.search.result_entry = self
+            .search
+            .results
+            .get(at)
+            .and_then(|found| Some((found.path.clone(), entry_at(&found.path)?)));
+    }
+
     /// Opens a result: a folder in this window, a file in its default app.
     pub(super) fn open_result(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(found) = self.search.results.get(at).cloned() else {
@@ -358,7 +381,23 @@ impl Explorer {
                 self.search.parsed.content.clone().unwrap_or_default(),
             )
         });
-        let row_height = if inside.is_some() { 44. } else { 30. };
+        let wrap = self.settings.wrap_results;
+        let row_height = match (inside.is_some(), wrap) {
+            (true, true) => 80.,
+            (true, false) => 44.,
+            (false, _) => 30.,
+        };
+        // What was asked for, to mark where it is in each result.
+        let words = self.search.parsed.words.trim().to_string();
+        let text = self.search.parsed.content.clone().unwrap_or_default();
+        let mut mark = accent;
+        mark.alpha = 0.4;
+        let mark = waykit::HighlightStyle {
+            background_color: Some(waykit::rgba_to_hsla(mark)),
+            font_weight: Some(waykit::FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let showing_lines = inside.is_some();
         let asked = self.search.query.trim().to_string();
         div()
             .size_full()
@@ -366,6 +405,10 @@ impl Explorer {
             .flex_col()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .px_3()
                     .py_1p5()
                     .text_size(px(12.))
@@ -400,6 +443,28 @@ impl Explorer {
                         None if count >= MOST => format!("The best {MOST} for “{asked}” in your files"),
                         None => format!("{count} found in your files"),
                         },
+                    })
+                    // Long lines found inside files: cut short, or wrapped.
+                    .when(showing_lines, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_none()
+                                .child("Wrap lines")
+                                .child(Toggle::new("wrap-results", wrap).size(ButtonSize::Mini).on_change({
+                                    let this = cx.entity().downgrade();
+                                    move |on, _, cx| {
+                                        this.update(cx, |this, cx| {
+                                            this.settings.wrap_results = on;
+                                            this.settings.save();
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                    }
+                                })),
+                        )
                     }),
             )
             .child(
@@ -461,7 +526,13 @@ impl Explorer {
                                                         .flex()
                                                         .items_center()
                                                         .gap_2()
-                                                        .child(div().flex_none().max_w(px(320.)).truncate().child(name))
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .max_w(px(320.))
+                                                                .truncate()
+                                                                .child(marked(name, &words, mark)),
+                                                        )
                                                         .child(
                                                             div()
                                                                 .flex_1()
@@ -475,15 +546,23 @@ impl Explorer {
                                                 // The line the text is on, from a search inside files.
                                                 .children(line.map(|line| {
                                                     div()
-                                                        .truncate()
+                                                        .when(!wrap, |this| this.truncate())
+                                                        .when(wrap, |this| this.line_clamp(3))
+                                                        .child(marked(line, &text, mark))
                                                         .font_family("Noto Sans Mono")
                                                         .text_size(px(11.5))
                                                         .text_color(if selected { on_accent } else { secondary })
-                                                        .child(line)
                                                 })),
                                         )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                                this.select_result(at);
+                                                this.open_menu(event.position, None, MenuTarget::Result(at), cx);
+                                            }),
+                                        )
                                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                            this.search.selected_result = Some(at);
+                                            this.select_result(at);
                                             if event.click_count() >= 2 {
                                                 this.open_result(at, window, cx);
                                             }
@@ -495,6 +574,7 @@ impl Explorer {
                     }),
                 )
                 .smooth_scroll()
+                .track_scroll(&self.results_scroll)
                 .flex_1()
                 .px_1(),
             )
@@ -698,4 +778,38 @@ impl Explorer {
                 )
             })
     }
+}
+
+/// An entry for a file found anywhere, as a listing would make it, for the preview.
+fn entry_at(path: &Path) -> Option<Entry> {
+    let name = path.file_name()?.to_owned();
+    let meta = std::fs::metadata(path).ok()?;
+    let kind = if meta.is_dir() { wayplorer_fs::Kind::Folder } else { wayplorer_fs::Kind::File };
+    Some(Entry {
+        hidden: name.to_string_lossy().starts_with('.'),
+        name,
+        kind,
+        meta: Some(wayplorer_fs::Meta {
+            kind,
+            is_folder: meta.is_dir(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }),
+    })
+}
+
+/// `text` with every place `needle` is in it (any case) marked with `mark`.
+fn marked(text: impl Into<SharedString>, needle: &str, mark: waykit::HighlightStyle) -> waykit::StyledText {
+    let text: SharedString = text.into();
+    let needle = needle.to_lowercase();
+    let lower = text.to_lowercase();
+    // Lowercasing that changes lengths would put the marks off: none then.
+    if needle.is_empty() || lower.len() != text.len() {
+        return waykit::StyledText::new(text);
+    }
+    let marks: Vec<_> = lower
+        .match_indices(&needle)
+        .map(|(at, found)| (at..at + found.len(), mark))
+        .collect();
+    waykit::StyledText::new(text).with_highlights(marks)
 }

@@ -12,6 +12,8 @@ pub(super) enum MenuTarget {
     Files,
     /// A place in the sidebar, and whether it's one the user pinned.
     Place(PathBuf, bool),
+    /// A search result, by its place in the results.
+    Result(usize),
 }
 
 impl Explorer {
@@ -279,6 +281,30 @@ impl Explorer {
                     let unpin = path.clone();
                     items.push(place_item("Unpin from Sidebar", Box::new(move |this, _, cx| this.set_pinned(unpin.clone(), false, cx))));
                 }
+            }
+            MenuTarget::Result(at) => {
+                let at = *at;
+                let result_item = |label: &'static str, run: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+                    let this = this.clone();
+                    MenuItem::new(label, move |window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.menu = None;
+                            run(this, at, window, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                };
+                items.push(result_item("Open", |this, at, window, cx| this.open_result(at, window, cx)));
+                items.push(result_item("Show in Folder", |this, at, window, cx| {
+                    this.show_result_in_folder(at, window, cx)
+                }));
+                items.push(result_item("Copy Path", |this, at, _, cx| {
+                    if let Some(found) = this.search.results.get(at) {
+                        let path = found.path.clone();
+                        this.copy_paths(vec![path], cx);
+                    }
+                }));
             }
             MenuTarget::Files if self.selected.is_empty() => {
                 items.push(item("New Folder", |this, window, cx| this.make_folder(window, cx)));

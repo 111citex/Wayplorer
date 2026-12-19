@@ -532,7 +532,17 @@ impl Sink for First {
 
     fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> Result<bool, io::Error> {
         let line = String::from_utf8_lossy(found.bytes());
-        let line: String = line.trim().chars().take(200).collect();
+        // Tabs as spaces, and no control characters (a log's color codes) to show as boxes.
+        let line: String = line
+            .trim()
+            .chars()
+            .filter_map(|c| match c {
+                '\t' => Some(' '),
+                c if c.is_control() => None,
+                c => Some(c),
+            })
+            .take(300)
+            .collect();
         self.0 = Some(line);
         Ok(false)
     }
