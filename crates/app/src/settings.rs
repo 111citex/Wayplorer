@@ -248,6 +248,8 @@ pub struct Settings {
     pub fit: Fit,
     /// Folders pinned to the sidebar.
     pub pinned: Vec<PathBuf>,
+    /// Keeps an index of all the user's files, for searching them all.
+    pub indexing: bool,
     /// The terminal "Open Terminal Here" runs, if not the system's.
     pub terminal: Option<String>,
     /// For folders without their own.
@@ -270,6 +272,7 @@ impl Default for Settings {
             preview_style: PreviewStyle::default(),
             fit: Fit::default(),
             pinned: Vec::new(),
+            indexing: false,
             terminal: None,
             default_view: FolderView::default(),
             folders: BTreeMap::new(),

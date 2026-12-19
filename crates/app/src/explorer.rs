@@ -42,11 +42,13 @@ mod dnd;
 mod menu;
 mod operations;
 mod picker;
+mod search;
 mod tabs;
 
 use menu::MenuTarget;
 use operations::{Asking, Running, Undo};
 use picker::PickerState;
+use search::SearchState;
 
 /// How tall a row of the Details view is.
 const ROW: f32 = 26.;
@@ -249,6 +251,10 @@ pub struct Explorer {
     watch: Option<FolderWatch>,
     _watching: Task<()>,
     path_listed: Option<PathBuf>,
+    /// The search box, what's typed in it, and the index.
+    search_field: Entity<TextArea>,
+    search: SearchState,
+    _search_events: Subscription,
     /// Set when this window is a file picker for an app.
     picker: Option<PickerState>,
     /// A folder hovered by a drag, and since when: it opens after a moment.
@@ -288,6 +294,7 @@ impl Explorer {
             window.set_zoom(settings.zoom, cx);
         }
         let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        let (search_field, search_events) = Self::make_search_field(window, cx);
         let mut this = Self {
             path: path.clone(),
             history: History::default(),
@@ -350,6 +357,9 @@ impl Explorer {
             path_listed: None,
             keep_selected: Vec::new(),
             spring: None,
+            search_field,
+            search: SearchState::default(),
+            _search_events: search_events,
             picker: None,
             thumbs: Default::default(),
             thumb_queue: Default::default(),
@@ -360,6 +370,7 @@ impl Explorer {
         };
         this.load(path, window, cx);
         this.read_drives(cx);
+        this.start_indexing(cx);
         this
     }
 
@@ -431,6 +442,11 @@ impl Explorer {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.keep_selected.clear();
             self.thumb_queue.clear();
+            if !self.search.query.is_empty() {
+                self.search.query.clear();
+                self.search.results.clear();
+                self.search_field.update(cx, |field, cx| field.clear(cx));
+            }
             if self.thumbs.len() > 4_000 {
                 self.thumbs.clear();
             }
@@ -580,7 +596,9 @@ impl Explorer {
             .copied()
             .filter(|&at| {
                 let entry = &self.entries[at as usize];
-                (show_hidden || !entry.hidden) && !self.picker_hides(entry)
+                (show_hidden || !entry.hidden)
+                    && !self.picker_hides(entry)
+                    && !self.search_hides(entry)
             })
             .collect();
         self.rows = rows;
@@ -958,6 +976,12 @@ impl Explorer {
         // Anywhere in the window.
         match key {
             "l" if keys.control => return self.edit_address(window, cx),
+            "f" if keys.control => {
+                return self.search_field.update(cx, |field, cx| field.focus(window, cx));
+            }
+            "escape" if !self.search.query.is_empty() && self.renaming.is_none() => {
+                return self.clear_search(window, cx);
+            }
             "d" if keys.alt => return self.edit_address(window, cx),
             "h" if keys.control => return self.set_show_hidden(!self.settings.show_hidden, cx),
             "p" if keys.alt => {
@@ -1126,6 +1150,7 @@ impl Explorer {
                     .when(self.editing_address, |this| this.child(self.address.clone()))
                     .when(!self.editing_address, |this| this.child(self.breadcrumbs(cx))),
             )
+            .child(div().w(px(200.)).flex_none().child(self.search_field.clone()))
             .child(self.panel_button(Panel::View, icons::VIEW, "View", cx))
             .child(self.panel_button(Panel::Sort, icons::SORT, "Sort", cx))
             .child(self.panel_button(Panel::Settings, icons::COG, "Settings", cx))
@@ -1541,6 +1566,12 @@ impl Explorer {
                     this.settings.save();
                     cx.notify();
                 },
+            ))
+            .child(row(
+                "indexing",
+                "Search all my files (keeps an index)",
+                self.settings.indexing,
+                |this, on, cx| this.set_indexing(on, cx),
             ))
             .child(row(
                 "single-click",
@@ -2925,6 +2956,7 @@ impl Explorer {
         }
         let zoom = self.settings.zoom;
         let running = self.running_view(cx);
+        let indexing = self.indexing_status();
         div()
             .flex()
             .items_center()
@@ -2942,6 +2974,7 @@ impl Explorer {
             )
             .child(div().flex_1())
             .children(running)
+            .children(indexing)
             .when_some(self.message.clone(), |this, message| {
                 this.child(div().text_color(theme.red).child(message))
             })
@@ -3031,14 +3064,16 @@ impl Render for Explorer {
         let side_offset = self.side_offset;
         let side_bar = (self.side_max > 0.5).then(|| self.side_bar(needs, area_width, cx));
 
+        let results = self.showing_results();
         let items = match self.empty(cx) {
+            _ if results => self.results_view(cx).into_any_element(),
             Some(empty) => empty.into_any_element(),
             None if self.view.is_details() => self.details(cx).into_any_element(),
             None => self.icons(cx).into_any_element(),
         };
         let dragging =
             self.resizing.is_some() || self.panning.is_some() || self.side_drag.is_some();
-        let details = self.view.is_details() && !self.rows.is_empty();
+        let details = self.view.is_details() && !self.rows.is_empty() && !results;
         let header = details.then(|| self.header(cx));
         let preview = preview_shown.then(|| {
             div()

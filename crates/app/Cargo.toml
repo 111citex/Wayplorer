@@ -11,6 +11,7 @@ publish.workspace = true
 waykit = { workspace = true, default-features = false, features = ["video", "global-shortcuts"] }
 wayplorer-fs.workspace = true
 wayplorer-thumbs.workspace = true
+wayplorer-index.workspace = true
 jiff = "0.2"
 # The session bus: one instance, and org.freedesktop.FileManager1.
 zbus = "5"
