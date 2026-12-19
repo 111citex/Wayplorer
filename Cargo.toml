@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+waykit = { path = "../waykit" }
+wayplorer-fs = { path = "crates/fs" }
+wayplorer-index = { path = "crates/index" }
+wayplorer-thumbs = { path = "crates/thumbs" }
+wayplorer-mime = { path = "crates/mime" }
+wayplorer-portal = { path = "crates/portal" }
+rayon = "1"
+tempfile = "3"
+
+# Built for speed: what's measured and shipped (PLAN.md section 14).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
+incremental = false
+
+# Release speed, with symbols for perf and waykit's inspector.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
+
+# Quick to build while working, with dependencies (decoders, the engine) still optimized.
+[profile.dev.package."*"]
+opt-level = 2

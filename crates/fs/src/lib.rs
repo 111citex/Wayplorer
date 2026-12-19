@@ -1,0 +1,14 @@
+//! Wayplorer's file system layer: listing folders without blocking, sorting, hidden files,
+//! reading what's typed in the address bar, and opening files with their default app.
+//!
+//! Nothing here touches the UI, so all of it is tested without a window.
+
+mod listing;
+mod open;
+mod path;
+mod sort;
+
+pub use listing::{Entry, Kind, ListEvent, Listing, Meta, RealFs, Source, list};
+pub use open::open_with_default_app;
+pub use path::{display_name, resolve_typed_path};
+pub use sort::{Field, SortKey, natural_cmp, sort_order};

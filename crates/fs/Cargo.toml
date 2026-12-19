@@ -1,0 +1,12 @@
+[package]
+name = "wayplorer-fs"
+description = "Listing folders, sorting, opening files: Wayplorer's file system layer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

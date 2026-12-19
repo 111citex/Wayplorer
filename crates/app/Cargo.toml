@@ -1,0 +1,10 @@
+[package]
+name = "wayplorer"
+description = "A file explorer and file picker for Wayland"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+waykit.workspace = true
+wayplorer-fs.workspace = true
