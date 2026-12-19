@@ -4,6 +4,8 @@
 //! whose time doesn't match the file is old and made again. Files that fail are noted under
 //! `fail/wayplorer/`, so they aren't tried on every visit.
 
+pub mod pdf;
+
 use md5::{Digest, Md5};
 use std::{
     fs::File,
@@ -88,7 +90,7 @@ fn uri(path: &Path) -> String {
     out
 }
 
-fn md5_hex(text: &str) -> String {
+pub(crate) fn md5_hex(text: &str) -> String {
     Md5::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))

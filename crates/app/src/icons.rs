@@ -109,6 +109,11 @@ outline!(
     PLACE_VIDEOS,
     r#"<rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="m10 9.2 4.8 2.8-4.8 2.8z"/>"#
 );
+// A clock, for recent folders.
+outline!(
+    PLACE_RECENT,
+    r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#
+);
 outline!(
     PLACE_FOLDER,
     r#"<path d="M3.5 7a2 2 0 0 1 2-2h3.7l2 2.2h7.3a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#

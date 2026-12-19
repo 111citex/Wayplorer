@@ -115,10 +115,14 @@ impl Explorer {
 
     /// Puts a text field over the entry's name; Enter renames it, Escape leaves it.
     pub(super) fn start_rename(&mut self, at: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.entries[at as usize].name.to_string_lossy().into_owned();
+        let entry = &self.entries[at as usize];
+        let name = entry.name.to_string_lossy().into_owned();
+        let stem = name_stem(&name, entry.is_folder());
         let field = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Small));
         field.update(cx, |field, cx| {
             field.set_text(&name, cx);
+            // The name before its extensions is selected, ready to type over.
+            field.select_range(0, stem, cx);
             field.focus(window, cx);
         });
         let events = cx.subscribe_in(&field, window, move |this, _, event, window, cx| {
@@ -415,5 +419,29 @@ impl Explorer {
                         .on_dismiss(close),
                 ),
         )
+    }
+}
+
+/// Where a name's own part ends, before its extensions: `notes` in `notes.tar.gz`. A dot file's
+/// leading dot doesn't count, and a folder's whole name is its own.
+fn name_stem(name: &str, folder: bool) -> usize {
+    if folder {
+        return name.len();
+    }
+    let skip = usize::from(name.starts_with('.'));
+    name[skip..].find('.').map_or(name.len(), |dot| skip + dot)
+}
+
+#[cfg(test)]
+mod stem_tests {
+    use super::name_stem;
+
+    #[test]
+    fn the_name_before_its_extensions() {
+        assert_eq!(name_stem("example_name.dot.png", false), "example_name".len());
+        assert_eq!(name_stem("notes", false), 5);
+        assert_eq!(name_stem(".bashrc", false), 7);
+        assert_eq!(name_stem(".config.toml", false), 7);
+        assert_eq!(name_stem("v1.2 release", true), 12);
     }
 }

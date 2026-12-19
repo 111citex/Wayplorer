@@ -58,6 +58,7 @@ const POPOVER_INNER: f32 = 276.;
 /// How long a hover takes to fade in and out, as Apple's controls do.
 const HOVER: Duration = Duration::from_millis(64);
 /// The least width of the preview panel while it plays a video, so its controls fit.
+#[allow(dead_code)]
 const VIDEO_PREVIEW: f32 = 720.;
 /// How narrow and how wide the preview panel may be dragged.
 const PREVIEW: (f32, f32) = (220., 720.);
@@ -192,6 +193,8 @@ pub struct Explorer {
     /// What's inside the selected file, once read: its text, or an archive's entries.
     preview_text: Option<SharedString>,
     preview_archive: Option<Result<Vec<ArchiveEntry>, SharedString>>,
+    /// A PDF's pages, drawn so far, out of how many it has (once known), or why it couldn't be.
+    preview_pdf: Option<PdfPreview>,
     _preview_load: Task<()>,
     /// How far the files are scrolled sideways, as far as they can be, and a thumb being
     /// dragged: where it began, and the scroll then.
@@ -212,6 +215,10 @@ pub struct Explorer {
     anchor: Option<u32>,
     load: Load,
     listing: Option<Listing>,
+    /// While the folder shown is listed again (after a change in it): the new listing, built
+    /// out of sight, so the old one stays until the new one is whole and sorted, never
+    /// flashing empty.
+    quiet: Option<Vec<Entry>>,
     /// Goes up with each folder and each sort, so stale results are dropped.
     generation: u64,
     focus: FocusHandle,
@@ -322,6 +329,7 @@ impl Explorer {
             zoom_tick: Instant::now(),
             preview_text: None,
             preview_archive: None,
+            preview_pdf: None,
             _preview_load: Task::ready(()),
             side_offset: 0.,
             side_max: 0.,
@@ -366,6 +374,7 @@ impl Explorer {
             _pump: Task::ready(()),
             _sort: Task::ready(()),
             watch: None,
+            quiet: None,
             _watching: Task::ready(()),
             path_listed: None,
             keep_selected: Vec::new(),
@@ -430,8 +439,59 @@ impl Explorer {
         self.relist_path(path, cx);
     }
 
+    /// Keeps `path` first among the folders last visited.
+    fn remember_recent(&mut self, path: &Path) {
+        if self.picker.is_some() {
+            return;
+        }
+        let recent = &mut self.settings.recent;
+        if recent.first().is_some_and(|first| first == path) {
+            return;
+        }
+        recent.retain(|known| known != path);
+        recent.insert(0, path.to_path_buf());
+        recent.truncate(12);
+        self.settings.save();
+    }
+
+    /// The last three folders visited that aren't already in the sidebar, for its Recent.
+    fn recent_folders(&self) -> Vec<PathBuf> {
+        self.settings
+            .recent
+            .iter()
+            .filter(|path| {
+                path.as_os_str() != "/"
+                    && !self.places.iter().any(|place| place.path == **path)
+                    && !self.settings.pinned.contains(path)
+                    && !self.drives.iter().any(|(drive, _)| drive.path == **path)
+                    && path.is_dir()
+            })
+            .take(3)
+            .cloned()
+            .collect()
+    }
+
     /// Lists `path` (again), in the view and sort it keeps, without touching history.
     fn relist_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let same_folder = self.watch.is_some() && self.path_listed.as_deref() == Some(path.as_path());
+        // The same folder again, shown whole: listed out of sight, then swapped in.
+        if same_folder && self.load == Load::Ready && !self.entries.is_empty() {
+            self.generation += 1;
+            self.quiet = Some(Vec::new());
+            self.listing = Some(list(path, Arc::new(RealFs)));
+            self._sort = Task::ready(());
+            self._pump = cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(PUMP_EVERY).await;
+                    let going = this.update(cx, |this, cx| this.pump(cx)).unwrap_or(false);
+                    if !going {
+                        break;
+                    }
+                }
+            });
+            return;
+        }
+        self.quiet = None;
         let kept = self.settings.folder_view(&path);
         self.view = kept.view;
         self.sort_keys = kept.sort_keys();
@@ -449,7 +509,6 @@ impl Explorer {
         self.editing_address = false;
         self.renaming = None;
         self.menu = None;
-        let same_folder = self.watch.is_some() && self.path_listed.as_deref() == Some(path.as_path());
         self.listing = Some(list(path.clone(), Arc::new(RealFs)));
         if !same_folder {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -463,6 +522,7 @@ impl Explorer {
                 self.thumbs.clear();
             }
             self.watch = FolderWatch::new(&path).ok();
+            self.remember_recent(&path);
             self.path_listed = Some(path);
             self._watching = cx.spawn(async move |this, cx| {
                 loop {
@@ -501,6 +561,9 @@ impl Explorer {
             return false;
         };
         let events = listing.poll();
+        if self.quiet.is_some() {
+            return self.pump_quietly(events, cx);
+        }
         let stalled = listing.is_stalled(STALL);
         let mut changed = false;
         let mut sort = false;
@@ -572,6 +635,82 @@ impl Explorer {
             self.listing = None;
         }
         !finished
+    }
+
+    /// Takes in a listing of the folder shown, out of sight; when it's whole, sorts it off the
+    /// window's thread and swaps it in, keeping the selection by name. Whether it's still going.
+    fn pump_quietly(&mut self, events: Vec<ListEvent>, cx: &mut Context<Self>) -> bool {
+        let Some(quiet) = &mut self.quiet else { return false };
+        let mut finished = false;
+        for event in events {
+            match event {
+                ListEvent::Names(names) => quiet.extend(names),
+                ListEvent::NamesDone => {}
+                ListEvent::Stats(stats) => {
+                    for (at, meta) in stats {
+                        if let Some(entry) = quiet.get_mut(at) {
+                            entry.meta = Some(meta);
+                        }
+                    }
+                }
+                ListEvent::Done => finished = true,
+                // The folder went away or can't be read now: say so, as a full listing would.
+                ListEvent::Failed(error) => {
+                    self.quiet = None;
+                    self.listing = None;
+                    self.load = Load::Failed(error.to_string().into());
+                    self.entries = Arc::default();
+                    self.order.clear();
+                    self.selected.clear();
+                    self.refresh_rows();
+                    cx.notify();
+                    return false;
+                }
+            }
+        }
+        if !finished {
+            return true;
+        }
+        self.listing = None;
+        let entries = Arc::new(self.quiet.take().unwrap_or_default());
+        let keep: Vec<std::ffi::OsString> = if self.keep_selected.is_empty() {
+            self.selected
+                .iter()
+                .filter_map(|&at| self.entries.get(at as usize).map(|entry| entry.name.clone()))
+                .collect()
+        } else {
+            std::mem::take(&mut self.keep_selected)
+        };
+        let cursor = self
+            .cursor
+            .and_then(|at| self.entries.get(at as usize).map(|entry| entry.name.clone()));
+        self.generation += 1;
+        let generation = self.generation;
+        let keys = self.sort_keys.clone();
+        self._sort = cx.spawn(async move |this, cx| {
+            let sorting = entries.clone();
+            let order = cx
+                .background_executor()
+                .spawn(async move { sort_order(&sorting, &keys, false) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let at_name = |name: &std::ffi::OsString| {
+                    entries.iter().position(|entry| entry.name == *name).map(|at| at as u32)
+                };
+                this.selected = keep.iter().filter_map(at_name).collect();
+                this.cursor = cursor.as_ref().and_then(at_name).or(this.selected.first().copied());
+                this.anchor = this.cursor;
+                this.entries = entries;
+                this.order = order;
+                this.refresh_rows();
+                cx.notify();
+            })
+            .ok();
+        });
+        false
     }
 
     /// Sorts on a thread of the background pool, so a big folder never holds up a frame.
@@ -1651,6 +1790,7 @@ impl Explorer {
 
     /// Quick access and the drives, as in Explorer's navigation pane.
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let recent = self.recent_folders();
         let theme = cx.theme();
         let heading = |text: &'static str| {
             div()
@@ -1747,6 +1887,12 @@ impl Explorer {
                 item(("pinned", at), path.clone(), *path == self.path, true)
                     .child(label(icons::PLACE_FOLDER, display_name(path).into_owned().into()))
             }))
+            .when(!recent.is_empty(), |this| this.child(heading("Recent")))
+            .children(recent.into_iter().enumerate().map(|(at, path)| {
+                let here = path == self.path;
+                let name = display_name(&path).into_owned();
+                item(("recent", at), path, here, false).child(label(icons::PLACE_RECENT, name.into()))
+            }))
             .when(!self.drives.is_empty(), |this| this.child(heading("Drives")))
             .children(self.drives.iter().enumerate().map(|(at, (drive, space))| {
                 let icon = if drive.network {
@@ -1821,12 +1967,11 @@ impl Explorer {
 
     /// The preview's width: the one it was given, but never so narrow, while a video shows,
     /// that the video's controls stop fitting.
+    ///
+    /// For now the video's least width is off, so the panel can be dragged freely with a
+    /// video in it too (`VIDEO_PREVIEW` is kept for when the controls fit any width).
     fn preview_width(&self) -> f32 {
-        if self.preview_video.is_some() {
-            self.settings.preview_width.max(VIDEO_PREVIEW)
-        } else {
-            self.settings.preview_width
-        }
+        self.settings.preview_width
     }
 
     fn preview_shown(&self) -> bool {
@@ -1886,6 +2031,9 @@ impl Explorer {
     fn load_preview_content(&mut self, showing: Option<u32>, cx: &mut Context<Self>) {
         self.preview_text = None;
         self.preview_archive = None;
+        if let Some(pdf) = self.preview_pdf.take() {
+            pdf.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self._preview_load = Task::ready(());
         let Some(at) = showing else { return };
         let entry = &self.entries[at as usize];
@@ -1894,7 +2042,9 @@ impl Explorer {
         }
         let path = self.path.join(&entry.name);
         let size = entry.meta.map_or(0, |meta| meta.size);
-        if archive::can_list(&entry.name) {
+        if is_pdf(&entry.name) {
+            self.load_pdf(at, path, cx);
+        } else if archive::can_list(&entry.name) {
             self._preview_load = cx.spawn(async move |this, cx| {
                 let listed = cx
                     .background_executor()
@@ -1930,6 +2080,115 @@ impl Explorer {
         }
     }
 
+    /// Draws the PDF's pages off the window's thread, showing each as it's done, about twice
+    /// the panel's width for a sharp page on any screen.
+    fn load_pdf(&mut self, at: u32, path: PathBuf, cx: &mut Context<Self>) {
+        let preview = PdfPreview {
+            pages: Vec::new(),
+            count: None,
+            failed: None,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let stop = preview.stop.clone();
+        self.preview_pdf = Some(preview);
+        let width = (self.preview_width() * 2.).clamp(600., 1600.) as u32;
+        let pages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done: Arc<std::sync::Mutex<Option<Result<usize, String>>>> = Arc::default();
+        {
+            let (pages, done) = (pages.clone(), done.clone());
+            std::thread::spawn(move || {
+                let result = wayplorer_thumbs::pdf::render_pages(&path, width, &stop, &pages)
+                    .map_err(|error| error.to_string());
+                *done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+            });
+        }
+        self._preview_load = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let finished = done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                let drawn = pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                let going = this
+                    .update(cx, |this, cx| {
+                        if this.preview_for != Some(at) {
+                            return false;
+                        }
+                        let Some(pdf) = &mut this.preview_pdf else { return false };
+                        if drawn.len() != pdf.pages.len() {
+                            pdf.pages = drawn;
+                            cx.notify();
+                        }
+                        match finished {
+                            Some(Ok(count)) => pdf.count = Some(count),
+                            Some(Err(error)) => pdf.failed = Some(error.into()),
+                            None => return true,
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// A PDF's pages, one under another, white on the panel, as they're drawn.
+    fn pdf_view(&self, cx: &Context<Self>) -> waykit::AnyElement {
+        let theme = cx.theme();
+        let secondary = theme.secondary_label;
+        let Some(pdf) = &self.preview_pdf else { return div().into_any_element() };
+        if let Some(error) = pdf.failed.clone().filter(|_| pdf.pages.is_empty()) {
+            return div()
+                .p_3()
+                .text_size(px(12.))
+                .text_color(secondary)
+                .child(format!("Couldn't show this PDF: {error}"))
+                .into_any_element();
+        }
+        if pdf.pages.is_empty() {
+            return Spinner::new("pdf-loading").into_any_element();
+        }
+        let more = pdf.count.map_or(0, |count| count.saturating_sub(pdf.pages.len()));
+        let list = div()
+            .id("pdf-preview")
+            .size_full()
+            .overflow_y_scroll()
+            .smooth_scroll()
+            .track_scroll(&self.inner_scroll)
+            .p_3()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .children(pdf.pages.iter().map(|page| {
+                img(page.clone())
+                    .w_full()
+                    .flex_none()
+                    .object_fit(ObjectFit::Contain)
+                    .rounded(px(4.))
+                    .shadow_md()
+            }))
+            .when(pdf.count.is_none(), |this| {
+                this.child(Spinner::new("pdf-more").size(ButtonSize::Small))
+            })
+            .when(more > 0 && pdf.count.is_some(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(secondary)
+                        .child(format!("…and {more} more pages")),
+                )
+            });
+        div()
+            .relative()
+            .size_full()
+            .group("inner-bar")
+            .child(list)
+            .child(hover_bar("inner-bar", &self.inner_scroll, cx))
+            .into_any_element()
+    }
+
     /// Whether the preview shows only the content, with no details under it.
     fn content_only(&self) -> bool {
         match self.settings.preview_style {
@@ -1939,6 +2198,7 @@ impl Explorer {
                 !entry.is_folder()
                     && (self.preview_video.is_some()
                         || is_picture(&entry.name)
+                        || is_pdf(&entry.name)
                         || self.preview_text.is_some())
             }),
         }
@@ -2319,6 +2579,8 @@ impl Explorer {
                     self.text_view(text, cx)
                 } else if self.preview_archive.is_some() {
                     self.archive_view(path.clone(), cx)
+                } else if self.preview_pdf.is_some() {
+                    self.pdf_view(cx)
                 } else {
                     file_icon(&entry.name, big, page, None)
                 };
@@ -3173,6 +3435,17 @@ impl Render for Explorer {
             )
             .when(dragging, |this| {
                 this.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    // The button let go outside the window, where its release never reaches
+                    // us: the drag ends as the pointer comes back without it.
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        if this.resizing.take().is_some() {
+                            this.settings.save();
+                        }
+                        this.panning = None;
+                        this.side_drag = None;
+                        cx.notify();
+                        return;
+                    }
                     if let Some((from, start)) = this.side_drag {
                         let (.., width, _) = this.files_area.get();
                         let track = (width - 16.).max(1.);
@@ -3281,6 +3554,19 @@ impl Render for Explorer {
             .children(self.menu_view(cx))
             .children(self.asking_view(cx))
     }
+}
+
+/// A PDF's pages being drawn for the preview.
+struct PdfPreview {
+    pages: Vec<PathBuf>,
+    count: Option<usize>,
+    failed: Option<SharedString>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Whether a file is a PDF, by its extension.
+fn is_pdf(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().to_lowercase().ends_with(".pdf")
 }
 
 /// Whether a file is a picture the image loader can show, by its extension.
