@@ -3583,22 +3583,9 @@ impl Explorer {
     }
 }
 
-/// A scroll bar for an area scrolled by `handle`, in a relatively positioned parent of the same
-/// size named `group`: hidden until the pointer is over that parent, then it fades in. Being
-/// part of the parent, it stays while the pointer is on the bar itself.
+/// A scroll bar shown while the pointer is over its area: waykit's.
 fn hover_bar(group: &'static str, handle: &ScrollHandle, cx: &Context<Explorer>) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    div()
-        .absolute()
-        .top(px(4.))
-        .bottom(px(4.))
-        .right(px(2.))
-        .opacity(0.)
-        .group_hover_style(group, |style| style.opacity(1.))
-        .transitions(|transitions| {
-            transitions.opacity(Duration::from_millis(220).with_easing(ease_in_out))
-        })
-        .child(scrollbar(group, handle).colors(theme.scroll_thumb, theme.scroll_thumb_active))
+    waykit::components::hover_scrollbar(group, handle, cx)
 }
 
 /// A sort chip being dragged: its place, and what it says.
