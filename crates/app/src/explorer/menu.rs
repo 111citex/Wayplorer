@@ -117,6 +117,22 @@ impl Explorer {
         }
     }
 
+    /// Makes a new file here, from a template or empty, and starts renaming it once listed.
+    pub(super) fn make_file(&mut self, template: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        match wayplorer_fs::new_file(&self.path, template.as_deref()) {
+            Ok(name) => {
+                self.push_undo(Undo::Made(vec![self.path.join(&name)]));
+                self.refresh(window, cx);
+                self.reselect = Some(name.clone());
+                self.pending_rename = Some(name);
+            }
+            Err(error) => {
+                self.message = Some(format!("Couldn't make a file here: {error}").into());
+                cx.notify();
+            }
+        }
+    }
+
     /// Puts a text field over the entry's name; Enter renames it, Escape leaves it.
     pub(super) fn start_rename(&mut self, at: u32, window: &mut Window, cx: &mut Context<Self>) {
         // The icon views have no room to type a name in place: a dialog asks for it.
@@ -304,6 +320,24 @@ impl Explorer {
             }
             MenuTarget::Files if self.selected.is_empty() => {
                 items.push(item("New Folder", |this, window, cx| this.make_folder(window, cx)));
+                items.push(item("New Text File", |this, window, cx| this.make_file(None, window, cx)));
+                // A New item for each template, from the templates folder.
+                let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                for template in wayplorer_fs::templates(&home).into_iter().take(10) {
+                    let name = template
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let this = this.clone();
+                    items.push(MenuItem::new(format!("New {name}"), move |window, cx| {
+                        let template = template.clone();
+                        this.update(cx, |this, cx| {
+                            this.menu = None;
+                            this.make_file(Some(template), window, cx);
+                        })
+                        .ok();
+                    }));
+                }
                 if self.clipboard_files(cx).is_some() {
                     items.push(item("Paste", |this, _, cx| {
                         let here = this.path.clone();

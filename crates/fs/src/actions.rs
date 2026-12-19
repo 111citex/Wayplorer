@@ -84,6 +84,28 @@ pub fn new_folder(folder: &Path) -> io::Result<OsString> {
     Ok(name)
 }
 
+/// Makes a new file in `folder`: a copy of `template`, named like it, or an empty
+/// "Untitled.txt". Says the name it got, numbered if that one's taken.
+pub fn new_file(folder: &Path, template: Option<&Path>) -> io::Result<OsString> {
+    let wanted = template
+        .and_then(Path::file_name)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| OsString::from("Untitled.txt"));
+    let name = free_name(folder, &wanted);
+    let to = folder.join(&name);
+    match template {
+        Some(template) => {
+            // Made empty first, so nothing of the same name can be replaced.
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+            std::fs::copy(template, &to)?;
+        }
+        None => {
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+        }
+    }
+    Ok(name)
+}
+
 /// Renames `name` in `folder` to `to`, refusing to replace what's already there, and names
 /// with a slash or that are empty.
 pub fn rename(folder: &Path, name: &OsStr, to: &OsStr) -> io::Result<()> {
@@ -361,6 +383,19 @@ fn percent_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_files_from_templates() {
+        let folder = tempfile::tempdir().unwrap();
+        let template = folder.path().join("Letter.odt");
+        std::fs::write(&template, "template").unwrap();
+        let place = folder.path().join("here");
+        std::fs::create_dir(&place).unwrap();
+        assert_eq!(new_file(&place, None).unwrap(), "Untitled.txt");
+        assert_eq!(new_file(&place, None).unwrap(), "Untitled 2.txt");
+        assert_eq!(new_file(&place, Some(&template)).unwrap(), "Letter.odt");
+        assert_eq!(std::fs::read_to_string(place.join("Letter.odt")).unwrap(), "template");
+    }
 
     #[test]
     fn folders_are_measured() {

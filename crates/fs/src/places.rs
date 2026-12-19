@@ -16,6 +16,35 @@ pub struct Place {
 }
 
 /// The user's own folders, in the order Explorer lists them: Home, then Desktop, Downloads,
+/// The templates folder `user-dirs.dirs` names (`~/Templates` if it names none): files there
+/// are offered for New in the right-click menu.
+pub fn templates_folder(home: &Path) -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
+    parse_user_dirs(&dirs, home)
+        .remove("XDG_TEMPLATES_DIR")
+        .filter(|folder| folder != home)
+        .unwrap_or_else(|| home.join("Templates"))
+}
+
+/// The templates there are, by name: the files in the templates folder (not hidden ones).
+pub fn templates(home: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(templates_folder(home))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
 /// Documents, Pictures, Music and Videos, where `user-dirs.dirs` says they are (or where they
 /// usually are). Only folders that exist.
 pub fn user_folders(home: &Path) -> Vec<Place> {
