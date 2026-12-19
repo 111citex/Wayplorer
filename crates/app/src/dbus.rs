@@ -189,8 +189,10 @@ pub fn make_default(executable: &Path) -> std::io::Result<()> {
     std::fs::write(
         applications.join("wayplorer.desktop"),
         format!(
-            "[Desktop Entry]\nType=Application\nName=Wayplorer\nGenericName=File Manager\n\
-             Comment=Browse your files\nExec={exe} %U\nIcon=system-file-manager\n\
+            "[Desktop Entry]\nType=Application\nName=Files\nGenericName=File Manager\n\
+             Comment=Wayplorer: browse your files\n\
+             Keywords=Wayplorer;explorer;folders;\n\
+             Exec={exe} %U\nIcon=system-file-manager\n\
              Terminal=false\nCategories=System;FileTools;FileManager;\n\
              MimeType=inode/directory;\nStartupWMClass=wayplorer\n"
         ),
