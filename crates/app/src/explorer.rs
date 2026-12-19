@@ -2836,7 +2836,7 @@ impl Explorer {
     fn side_bar(&self, needs: f32, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let track = (width - 16.).max(1.);
-        let thumb = (track * width / needs.max(1.)).clamp(24., track);
+        let thumb = (track * width / needs.max(1.)).clamp(24_f32.min(track), track);
         let at = (track - thumb) * self.side_offset / self.side_max.max(1.);
         let held = self.side_drag.is_some();
         div()
@@ -3085,7 +3085,8 @@ impl Render for Explorer {
 
         // How far the files can go sideways, from the area's width last drawn.
         let (.., area_width, _) = self.files_area.get();
-        self.side_max = if sideways {
+        // Not before the area has been measured, on the first frame.
+        self.side_max = if sideways && area_width > 0. {
             (needs - area_width).max(0.)
         } else {
             0.
