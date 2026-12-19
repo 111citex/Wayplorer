@@ -1902,6 +1902,8 @@ impl Explorer {
                 };
                 item(("drive", at), drive.path.clone(), drive.path == self.path, false)
                     .gap(px(7.))
+                    // Drives are cards, kept apart a little so two lit ones never touch.
+                    .when(at > 0, |this| this.mt(px(6.)))
                     .child(label(icon, drive.name.clone().into()))
                     .when_some(*space, |this, space| {
                         let used = 1. - space.free as f32 / space.total.max(1) as f32;
