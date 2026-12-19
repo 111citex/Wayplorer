@@ -50,6 +50,25 @@ impl Explorer {
     ) {
         use std::os::unix::fs::MetadataExt as _;
         self.spring = None;
+        // Dropped on the Trash: moved to it properly, so they can be put back.
+        if destination == wayplorer_fs::trash_files() {
+            let mut trashed = Vec::new();
+            let mut failed = Vec::new();
+            for path in paths.into_iter().filter(|path| !wayplorer_fs::is_in_trash(path)) {
+                match wayplorer_fs::move_to_trash(&path) {
+                    Ok(in_trash) => trashed.push((path, in_trash)),
+                    Err(error) => failed.push(format!("{}: {error}", display_name(&path))),
+                }
+            }
+            if !trashed.is_empty() {
+                self.push_undo(Undo::Trashed(trashed));
+            }
+            if let Some(first) = failed.first() {
+                self.message = Some(format!("Couldn't move it to the Trash. {first}").into());
+            }
+            self.refresh(window, cx);
+            return;
+        }
         // Dropped where they already are, or onto themselves: nothing to do.
         let paths: Vec<PathBuf> = paths
             .into_iter()
