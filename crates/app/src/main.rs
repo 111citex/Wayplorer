@@ -160,7 +160,7 @@ fn handle(request: Request, cx: &mut App) {
         },
         Request::Properties(paths) => {
             for path in paths {
-                properties::open(properties::Of::Item(path), cx);
+                properties::open(properties::Of::Item(path), settings::Settings::load().zoom, cx);
             }
         }
     }

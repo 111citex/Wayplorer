@@ -59,7 +59,8 @@ const POPOVER_INNER: f32 = 276.;
 /// How long a hover takes to fade in and out, as Apple's controls do.
 const HOVER: Duration = Duration::from_millis(64);
 /// The least width of the preview panel while it plays a video, so its controls fit.
-const VIDEO_PREVIEW: f32 = 658.;
+/// 657 screen pixels at 150% zoom: the width at which the video's controls still fit.
+const VIDEO_PREVIEW: f32 = 438.;
 /// How narrow and how wide the preview panel may be dragged.
 const PREVIEW: (f32, f32) = (220., 720.);
 /// How long a folder may say nothing before it's shown as not responding.

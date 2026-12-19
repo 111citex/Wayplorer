@@ -177,10 +177,10 @@ impl Explorer {
     pub(super) fn show_properties(&mut self, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
         if paths.is_empty() {
-            crate::properties::open(crate::properties::Of::Disk(self.path.clone()), cx);
+            crate::properties::open(crate::properties::Of::Disk(self.path.clone()), self.settings.zoom, cx);
         }
         for path in paths.into_iter().take(8) {
-            crate::properties::open(crate::properties::Of::Item(path), cx);
+            crate::properties::open(crate::properties::Of::Item(path), self.settings.zoom, cx);
         }
     }
 
@@ -265,7 +265,9 @@ impl Explorer {
                 } else {
                     crate::properties::Of::Item(path.clone())
                 };
-                items.push(place_item("Properties", Box::new(move |_, _, cx| crate::properties::open(of.clone(), cx))));
+                items.push(place_item("Properties", Box::new(move |this, _, cx| {
+                    crate::properties::open(of.clone(), this.settings.zoom, cx)
+                })));
             }
             MenuTarget::Result(at) => {
                 let at = *at;
@@ -320,7 +322,7 @@ impl Explorer {
                 );
                 items.push(item("Refresh", |this, window, cx| this.refresh(window, cx)));
                 items.push(item("Properties", |this, _, cx| {
-                    crate::properties::open(crate::properties::Of::Disk(this.path.clone()), cx)
+                    crate::properties::open(crate::properties::Of::Disk(this.path.clone()), this.settings.zoom, cx)
                 }));
                 if self.path == wayplorer_fs::trash_files() {
                     items.push(item("Empty Trash…", |this, _, cx| this.ask_empty_trash(cx)));
