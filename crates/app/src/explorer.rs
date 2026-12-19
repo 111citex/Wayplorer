@@ -23,7 +23,7 @@ use waykit::{
     ExternalDragPayload, FileDragPaths, FocusHandle,
     Focusable, IntoElement, KeyDownEvent, MotionDurationExt as _, MouseButton, MouseDownEvent,
     MouseMoveEvent, NavigationDirection, Render, ScrollStrategy, ScrollWheelEvent, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, anchored, canvas,
+    ScrollHandle, Subscription, Task, UniformListScrollHandle, Window, anchored, canvas,
     components::{
         Button, ButtonSize, ButtonStyle, Menu, MenuAlign, MenuItem, MenuPlacement, ProgressBar,
         SegmentedControl, Spinner, TextArea, TextAreaEvent, Toggle,
@@ -215,6 +215,10 @@ pub struct Explorer {
     generation: u64,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
+    /// Where the sidebar, the preview panel, and an archive's or text's preview are scrolled to.
+    sidebar_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
+    inner_scroll: ScrollHandle,
     address: Entity<TextArea>,
     editing_address: bool,
     panel: Option<Panel>,
@@ -333,6 +337,9 @@ impl Explorer {
             generation: 0,
             focus,
             scroll: UniformListScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            inner_scroll: ScrollHandle::new(),
             address,
             editing_address: false,
             panel: None,
@@ -1696,6 +1703,7 @@ impl Explorer {
             .h_full()
             .overflow_y_scroll()
             .smooth_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .px_2()
             .pb_2()
             .child(heading("Quick access"))
@@ -1934,11 +1942,12 @@ impl Explorer {
         };
         const SHOWN: usize = 1_000;
         let more = entries.len().saturating_sub(SHOWN);
-        div()
+        let list = div()
             .id("archive-preview")
             .size_full()
             .overflow_y_scroll()
             .smooth_scroll()
+            .track_scroll(&self.inner_scroll)
             .p_1()
             .text_size(px(12.))
             .children(entries.iter().take(SHOWN).enumerate().map(|(at, entry)| {
@@ -1995,23 +2004,36 @@ impl Explorer {
                         .text_color(secondary)
                         .child(format!("…and {more} more")),
                 )
-            })
+            });
+        div()
+            .relative()
+            .size_full()
+            .group("inner-bar")
+            .child(list)
+            .child(hover_bar("inner-bar", &self.inner_scroll, cx))
             .into_any_element()
     }
 
     /// The start of a text file, in a fixed-width font.
     fn text_view(&self, text: SharedString, cx: &Context<Self>) -> waykit::AnyElement {
-        div()
+        let view = div()
             .id("text-preview")
             .size_full()
             .overflow_y_scroll()
             .smooth_scroll()
+            .track_scroll(&self.inner_scroll)
             .p_3()
             .font_family("Noto Sans Mono")
             .text_size(px(11.5))
             .line_height(px(16.))
             .text_color(cx.theme().label)
-            .child(text)
+            .child(text);
+        div()
+            .relative()
+            .size_full()
+            .group("inner-bar")
+            .child(view)
+            .child(hover_bar("inner-bar", &self.inner_scroll, cx))
             .into_any_element()
     }
 
@@ -2222,7 +2244,9 @@ impl Explorer {
             .flex_none()
             .w(px(width))
             .h_full()
-            .when(!only_content, |this| this.overflow_y_scroll().smooth_scroll())
+            .when(!only_content, |this| {
+                this.overflow_y_scroll().smooth_scroll().track_scroll(&self.preview_scroll)
+            })
             .p_4()
             .flex()
             .flex_col()
@@ -2972,6 +2996,24 @@ impl Explorer {
     }
 }
 
+/// A scroll bar for an area scrolled by `handle`, in a relatively positioned parent of the same
+/// size named `group`: hidden until the pointer is over that parent, then it fades in. Being
+/// part of the parent, it stays while the pointer is on the bar itself.
+fn hover_bar(group: &'static str, handle: &ScrollHandle, cx: &Context<Explorer>) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    div()
+        .absolute()
+        .top(px(4.))
+        .bottom(px(4.))
+        .right(px(2.))
+        .opacity(0.)
+        .group_hover_style(group, |style| style.opacity(1.))
+        .transitions(|transitions| {
+            transitions.opacity(Duration::from_millis(220).with_easing(ease_in_out))
+        })
+        .child(scrollbar(group, handle).colors(theme.scroll_thumb, theme.scroll_thumb_active))
+}
+
 /// A sort chip being dragged: its place, and what it says.
 #[derive(Clone)]
 struct ChipDrag(usize, &'static str);
@@ -3068,7 +3110,15 @@ impl Render for Explorer {
                 .flex()
                 .h_full()
                 .child(self.preview_edge(cx))
-                .child(self.preview_panel(cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .h_full()
+                        .group("preview-bar")
+                        .child(self.preview_panel(cx))
+                        .child(hover_bar("preview-bar", &self.preview_scroll, cx)),
+                )
         });
         let theme = cx.theme();
         let (window_color, content, label) = (theme.window, theme.content, theme.label);
@@ -3132,7 +3182,15 @@ impl Render for Explorer {
                     .flex_1()
                     .flex()
                     .min_h_0()
-                    .child(self.sidebar(cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .h_full()
+                            .group("sidebar-bar")
+                            .child(self.sidebar(cx))
+                            .child(hover_bar("sidebar-bar", &self.sidebar_scroll, cx)),
+                    )
                     .child(self.sidebar_edge(cx))
                     .child(
                         div()
