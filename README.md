@@ -285,5 +285,7 @@ Libraries, picked for speed and for being Rust:
 
 ## Licenses
 
-Wayplorer is under the [Mozilla Public License 2.0](LICENSE). waykit's engine, which it's built
-with, is under the Apache License 2.0. See [NOTICE](NOTICE).
+Wayplorer is under the [Mozilla Public License 2.0](LICENSE), as is
+[waykit](https://github.com/111citex/waykit), the UI toolkit it's built with. waykit's engine,
+a modified [gpui-ce](https://github.com/gpui-ce/gpui-ce), is under the Apache License 2.0. See
+[NOTICE](NOTICE).
