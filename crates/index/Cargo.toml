@@ -3,6 +3,7 @@ name = "wayplorer-index"
 description = "The optional search index"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

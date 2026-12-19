@@ -213,7 +213,10 @@ mod tests {
             entry("Music", true, 0, 4),
         ];
         let name = [SortKey::ascending(Field::Name)];
-        assert_eq!(sorted(&entries, &name), ["a.png", "b.txt", "c.txt", "Music", "Photos"]);
+        assert_eq!(
+            sorted(&entries, &name),
+            ["a.png", "b.txt", "c.txt", "Music", "Photos"]
+        );
 
         let folders_then_name = [
             SortKey::ascending(Field::FoldersFirst),
@@ -263,7 +266,10 @@ mod tests {
     fn entries_without_stats_yet_still_sort() {
         let mut entries = vec![entry("b", false, 1, 1), entry("a", false, 1, 1)];
         entries[0].meta = None;
-        assert_eq!(sorted(&entries, &[SortKey::ascending(Field::Size)]), ["b", "a"]);
+        assert_eq!(
+            sorted(&entries, &[SortKey::ascending(Field::Size)]),
+            ["b", "a"]
+        );
     }
 
     #[test]

@@ -5,10 +5,11 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+license = "MPL-2.0"
 publish = false
 
 [workspace.dependencies]
-waykit = { path = "../waykit" }
+waykit = { path = "../waykit", default-features = false }
 wayplorer-fs = { path = "crates/fs" }
 wayplorer-index = { path = "crates/index" }
 wayplorer-thumbs = { path = "crates/thumbs" }

@@ -3,8 +3,19 @@ name = "wayplorer"
 description = "A file explorer and file picker for Wayland"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
-waykit.workspace = true
+# Without waykit's own font (Onest): Wayplorer uses the system's SF Pro.
+waykit = { workspace = true, default-features = false, features = ["video", "global-shortcuts"] }
 wayplorer-fs.workspace = true
+jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+# Looking inside ZIP files for the preview, and taking files out of them.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }

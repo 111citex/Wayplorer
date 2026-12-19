@@ -6,9 +6,11 @@
 mod listing;
 mod open;
 mod path;
+mod places;
 mod sort;
 
 pub use listing::{Entry, Kind, ListEvent, Listing, Meta, RealFs, Source, list};
 pub use open::open_with_default_app;
+pub use places::{Drive, Place, Space, drives, space, user_folders};
 pub use path::{display_name, resolve_typed_path};
 pub use sort::{Field, SortKey, natural_cmp, sort_order};

@@ -94,7 +94,9 @@ impl Source for RealFs {
         Ok(Box::new(entries.map(|entry| {
             let entry = entry?;
             // The type comes with the name on most file systems, without a stat.
-            let kind = entry.file_type().map_or(Kind::Unknown, |kind| kind_of(&kind));
+            let kind = entry
+                .file_type()
+                .map_or(Kind::Unknown, |kind| kind_of(&kind));
             Ok((entry.file_name(), kind))
         })))
     }
@@ -355,12 +357,18 @@ mod tests {
         let (entries, ..) = list_all(at, Duration::from_secs(5));
         let get = |name: &str| entries.iter().find(|e| e.name == name).unwrap();
         assert_eq!(entries.len(), 7);
-        assert!(entries.iter().all(|e| e.meta.is_some()), "every entry was stat'ed");
+        assert!(
+            entries.iter().all(|e| e.meta.is_some()),
+            "every entry was stat'ed"
+        );
         assert_eq!(get("notes.txt").kind, Kind::File);
         assert_eq!(get("notes.txt").meta.unwrap().size, 5);
         assert!(get("photos").is_folder());
         assert_eq!(get("pictures").kind, Kind::Link);
-        assert!(get("pictures").is_folder(), "a link to a folder counts as one");
+        assert!(
+            get("pictures").is_folder(),
+            "a link to a folder counts as one"
+        );
         assert!(!get("broken").is_folder(), "a broken link is still listed");
         assert!(get(".config").hidden, "dot files are hidden");
         assert!(get("build.log").hidden, "names in .hidden are hidden");
@@ -388,7 +396,10 @@ mod tests {
         std::fs::write(folder.path().join(&name), b"x").unwrap();
         let (entries, ..) = list_all(folder.path(), Duration::from_secs(5));
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, name, "the real bytes, for opening and renaming");
+        assert_eq!(
+            entries[0].name, name,
+            "the real bytes, for opening and renaming"
+        );
         assert_eq!(entries[0].meta.unwrap().size, 1);
         assert_eq!(shown(&entries[0].name), "caf\u{fffd} menu.txt");
     }
@@ -446,7 +457,10 @@ mod tests {
         assert!(!listing.is_stalled(Duration::from_millis(100)));
         std::thread::sleep(Duration::from_millis(150));
         assert!(listing.poll().is_empty());
-        assert!(listing.is_stalled(Duration::from_millis(100)), "it says it isn't answering");
+        assert!(
+            listing.is_stalled(Duration::from_millis(100)),
+            "it says it isn't answering"
+        );
 
         // If the mount wakes up, the listing carries on.
         answer.store(true, Ordering::Relaxed);
@@ -466,9 +480,15 @@ mod tests {
 
     #[test]
     fn dropping_a_stuck_listing_returns_at_once() {
-        let listing = list("/mnt/dead", Arc::new(Stuck(Arc::new(AtomicBool::new(false)))));
+        let listing = list(
+            "/mnt/dead",
+            Arc::new(Stuck(Arc::new(AtomicBool::new(false)))),
+        );
         let started = Instant::now();
         drop(listing);
-        assert!(started.elapsed() < Duration::from_millis(50), "nothing waits for the thread");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "nothing waits for the thread"
+        );
     }
 }

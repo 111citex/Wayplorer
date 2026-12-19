@@ -1,0 +1,2859 @@
+//! The explorer window: toolbar, sidebar, the folder's items in Details or Icons, and the
+//! status bar.
+
+use crate::{
+    archive::{self, ArchiveEntry},
+    file_icon::{FileKind, file_icon},
+    fonts, format,
+    history::History,
+    icons,
+    settings::{Fit, FolderView, PreviewMode, PreviewStyle, Settings, View},
+};
+use std::{
+    cell::Cell as Shared,
+    collections::BTreeSet,
+    rc::Rc,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use waykit::{
+    ActiveTheme as _, Anchor, App, ClickEvent, Context, DispatchPhase, Entity,
+    ExternalDragPayload, FileDragPaths, FocusHandle,
+    Focusable, IntoElement, KeyDownEvent, MotionDurationExt as _, MouseButton, MouseDownEvent,
+    MouseMoveEvent, NavigationDirection, Render, ScrollStrategy, ScrollWheelEvent, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window, anchored, canvas,
+    components::{
+        Button, ButtonSize, ButtonStyle, Menu, MenuAlign, MenuItem, MenuPlacement, ProgressBar,
+        SegmentedControl, Spinner, TextArea, TextAreaEvent, Toggle,
+    },
+    video::{VideoControls, VideoPlayer},
+    ObjectFit, deferred, div, ease_in_out, img, point, relative,
+    prelude::*,
+    px, scrollbar, svg, uniform_list,
+};
+use wayplorer_fs::{
+    Drive, Entry, Field, ListEvent, Listing, Place, RealFs, SortKey, Space, display_name, drives,
+    list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
+};
+
+/// How tall a row of the Details view is.
+const ROW: f32 = 26.;
+/// The width inside a toolbar panel, between its padding.
+const POPOVER_INNER: f32 = 276.;
+/// How long a hover takes to fade in and out, as Apple's controls do.
+const HOVER: Duration = Duration::from_millis(64);
+/// The least width of the preview panel while it plays a video, so its controls fit.
+const VIDEO_PREVIEW: f32 = 720.;
+/// How narrow and how wide the preview panel may be dragged.
+const PREVIEW: (f32, f32) = (220., 720.);
+/// How long a folder may say nothing before it's shown as not responding.
+const STALL: Duration = Duration::from_secs(3);
+/// How often a listing in progress is looked at.
+const PUMP_EVERY: Duration = Duration::from_millis(8);
+/// How long typed letters keep adding to the name to jump to.
+const TYPE_AHEAD: Duration = Duration::from_millis(900);
+/// How narrow and how wide the sidebar may be dragged.
+const SIDEBAR: (f32, f32) = (150., 420.);
+/// When the window is narrow, the Name column keeps at least this, and the others shrink to
+/// this before rows are cut at the right.
+const MIN_NAME: f32 = 140.;
+const MIN_COLUMN: f32 = 40.;
+/// How narrow and how wide a column may be dragged.
+const COLUMN: (f32, f32) = (56., 480.);
+/// The width of the strip between the sidebar and the files that resizes it.
+const EDGE: f32 = 5.
+;
+/// The least time between two sizes when Ctrl + wheel changes them.
+const ZOOM_EVERY: Duration = Duration::from_millis(110);
+/// The window's zoom steps, as Ctrl + = and Ctrl + − go through them.
+const ZOOMS: [f32; 9] = [0.67, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
+
+/// Where the folder's listing is at.
+#[derive(Clone, PartialEq)]
+enum Load {
+    Listing,
+    NotResponding,
+    Ready,
+    Failed(SharedString),
+}
+
+/// Which toolbar panel is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    View,
+    Sort,
+    Settings,
+}
+
+/// What's being dragged to a new size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resize {
+    Sidebar,
+    /// One of the Details view's fixed columns: Date modified, Type, Size.
+    Column(usize),
+    Preview,
+}
+
+/// Moving the keyboard through the items.
+#[derive(Clone, Copy)]
+enum Move {
+    By(isize),
+    First,
+    Last,
+}
+
+/// A Details view's row height, icon size and text size, for its three sizes.
+fn row_size(view: View) -> (f32, f32, f32) {
+    match view {
+        View::DetailsLarge => (36., 26., 14.),
+        View::DetailsExtraLarge => (48., 36., 15.),
+        _ => (ROW, 18., 13.),
+    }
+}
+
+/// How big an item of an Icons view is, and its icon.
+#[derive(Clone, Copy)]
+struct Cell {
+    width: f32,
+    height: f32,
+    icon: f32,
+    /// The name beside the icon rather than under it.
+    beside: bool,
+}
+
+fn cell(view: View) -> Cell {
+    match view {
+        View::Details | View::DetailsLarge | View::DetailsExtraLarge | View::SmallIcons => Cell {
+            width: 230.,
+            height: ROW,
+            icon: 16.,
+            beside: true,
+        },
+        View::MediumIcons => Cell {
+            width: 108.,
+            height: 104.,
+            icon: 48.,
+            beside: false,
+        },
+        View::LargeIcons => Cell {
+            width: 150.,
+            height: 150.,
+            icon: 96.,
+            beside: false,
+        },
+        View::ExtraLargeIcons => Cell {
+            width: 236.,
+            height: 244.,
+            icon: 180.,
+            beside: false,
+        },
+    }
+}
+
+pub struct Explorer {
+    path: PathBuf,
+    history: History,
+    settings: Settings,
+    /// The folder's entries, in the order the file system gave them.
+    entries: Arc<Vec<Entry>>,
+    /// The entries' places, sorted.
+    order: Vec<u32>,
+    /// What's shown: `order` without hidden files, unless they're shown.
+    rows: Vec<u32>,
+    sort_keys: Vec<SortKey>,
+    view: View,
+    /// Items across a line of an Icons view, and their width, as last drawn.
+    per_line: usize,
+    cell_width: f32,
+    /// The preview's zoom and where the zoomed content sits, for the entry it's of.
+    preview_zoom: f32,
+    preview_offset: (f32, f32),
+    /// Where the zoom is easing to, the point it's pinned to (the pointer's place on the stage,
+    /// and where that falls on the picture, as fractions), and when it last moved.
+    zoom_target: f32,
+    zoom_anchor: Option<((f32, f32), (f32, f32))>,
+    zoom_tick: Instant,
+    /// What's inside the selected file, once read: its text, or an archive's entries.
+    preview_text: Option<SharedString>,
+    preview_archive: Option<Result<Vec<ArchiveEntry>, SharedString>>,
+    _preview_load: Task<()>,
+    /// How far the files are scrolled sideways, as far as they can be, and a thumb being
+    /// dragged: where it began, and the scroll then.
+    side_offset: f32,
+    side_max: f32,
+    side_drag: Option<(f32, f32)>,
+    /// Where the files' area was last drawn: left, top, width, height.
+    files_area: Rc<Shared<(f32, f32, f32, f32)>>,
+    preview_for: Option<u32>,
+    /// While a zoomed preview is dragged: where the drag began, and the content's place then.
+    panning: Option<((f32, f32), (f32, f32))>,
+    /// Where the preview's stage was last drawn: left, top, width, height.
+    stage: Rc<Shared<(f32, f32, f32, f32)>>,
+    /// Selected entries, by their place in `entries`.
+    selected: BTreeSet<u32>,
+    /// The entry the keyboard is on, and where Shift selections start.
+    cursor: Option<u32>,
+    anchor: Option<u32>,
+    load: Load,
+    listing: Option<Listing>,
+    /// Goes up with each folder and each sort, so stale results are dropped.
+    generation: u64,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    address: Entity<TextArea>,
+    editing_address: bool,
+    panel: Option<Panel>,
+    /// The panel that just closed by a click outside it, so its own button doesn't reopen it.
+    closed: Option<(Panel, Instant)>,
+    /// While something is dragged to a new size: what, where the drag began, and its size then.
+    resizing: Option<(Resize, f32, f32)>,
+    last_zoom: Instant,
+    /// Whether the pointer is over the files (the scroll bar included), which shows the bar.
+    over_items: bool,
+    typed: (String, Instant),
+    /// After going up, the folder just left, to select once it's listed.
+    reselect: Option<std::ffi::OsString>,
+    message: Option<SharedString>,
+    places: Vec<Place>,
+    /// Mounted drives, with their space once it's known.
+    drives: Vec<(Drive, Option<Space>)>,
+    _pump: Task<()>,
+    _sort: Task<()>,
+    _spaces: Task<()>,
+    /// The video in the preview, while one is selected: its file, and its player and controls.
+    preview_video: Option<(PathBuf, Entity<VideoControls>)>,
+    _address_events: Subscription,
+}
+
+impl Explorer {
+    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let address = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Small));
+        let address_events = cx.subscribe_in(&address, window, Self::on_address_event);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let settings = Settings::load();
+        if settings.zoom != 1. {
+            window.set_zoom(settings.zoom, cx);
+        }
+        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        let mut this = Self {
+            path: path.clone(),
+            history: History::default(),
+            settings,
+            entries: Arc::default(),
+            order: Vec::new(),
+            rows: Vec::new(),
+            sort_keys: Vec::new(),
+            view: View::Details,
+            per_line: 1,
+            cell_width: 100.,
+            preview_zoom: 1.,
+            preview_offset: (0., 0.),
+            zoom_target: 1.,
+            zoom_anchor: None,
+            zoom_tick: Instant::now(),
+            preview_text: None,
+            preview_archive: None,
+            _preview_load: Task::ready(()),
+            side_offset: 0.,
+            side_max: 0.,
+            side_drag: None,
+            files_area: Rc::default(),
+            preview_for: None,
+            panning: None,
+            stage: Rc::default(),
+            selected: BTreeSet::new(),
+            cursor: None,
+            anchor: None,
+            load: Load::Listing,
+            listing: None,
+            generation: 0,
+            focus,
+            scroll: UniformListScrollHandle::new(),
+            address,
+            editing_address: false,
+            panel: None,
+            closed: None,
+            resizing: None,
+            last_zoom: Instant::now(),
+            over_items: false,
+            typed: (String::new(), Instant::now()),
+            reselect: None,
+            message: None,
+            places: user_folders(&home),
+            drives: Vec::new(),
+            _pump: Task::ready(()),
+            _sort: Task::ready(()),
+            _spaces: Task::ready(()),
+            preview_video: None,
+            _address_events: address_events,
+        };
+        this.load(path, window, cx);
+        this.read_drives(cx);
+        this
+    }
+
+    // --- Going places ---
+
+    /// Shows `path`, remembering where it came from.
+    fn go(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path != self.path {
+            self.history.left(&self.path);
+        }
+        self.load(path, window, cx);
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(to) = self.history.back(&self.path) {
+            self.load(to, window, cx);
+        }
+    }
+
+    fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(to) = self.history.forward(&self.path) {
+            self.load(to, window, cx);
+        }
+    }
+
+    fn up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(parent) = self.path.parent().map(Path::to_path_buf) {
+            let from = self.path.file_name().map(ToOwned::to_owned);
+            self.go(parent, window, cx);
+            // The folder just left is selected in its parent, as in Explorer.
+            self.reselect = from;
+        }
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(self.path.clone(), window, cx);
+    }
+
+    /// Lists `path` without touching history, in the view and sort it keeps.
+    fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&format!("{} — Wayplorer", display_name(&path)));
+        let kept = self.settings.folder_view(&path);
+        self.view = kept.view;
+        self.sort_keys = kept.sort_keys();
+        self.path = path.clone();
+        self.generation += 1;
+        self.entries = Arc::default();
+        self.order.clear();
+        self.rows.clear();
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.reselect = None;
+        self.message = None;
+        self.load = Load::Listing;
+        self.editing_address = false;
+        self.listing = Some(list(path, Arc::new(RealFs)));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self._sort = Task::ready(());
+        self._pump = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PUMP_EVERY).await;
+                let going = this.update(cx, |this, cx| this.pump(cx)).unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Takes in what the listing found since last time. Whether it's still going.
+    fn pump(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(listing) = &mut self.listing else {
+            return false;
+        };
+        let events = listing.poll();
+        let stalled = listing.is_stalled(STALL);
+        let mut changed = false;
+        let mut sort = false;
+        let mut finished = false;
+        for event in events {
+            changed = true;
+            match event {
+                ListEvent::Names(names) => {
+                    let entries = Arc::make_mut(&mut self.entries);
+                    let first = entries.len() as u32;
+                    entries.extend(names);
+                    self.order.extend(first..entries.len() as u32);
+                }
+                ListEvent::NamesDone => {
+                    // Sorted at once by what's known; again when sizes and dates are in.
+                    sort = !self
+                        .sort_keys
+                        .iter()
+                        .any(|key| matches!(key.field, Field::Size | Field::Modified));
+                }
+                ListEvent::Stats(stats) => {
+                    let entries = Arc::make_mut(&mut self.entries);
+                    for (at, meta) in stats {
+                        entries[at].meta = Some(meta);
+                    }
+                }
+                ListEvent::Done => {
+                    sort = true;
+                    finished = true;
+                    self.load = Load::Ready;
+                }
+                ListEvent::Failed(error) => {
+                    finished = true;
+                    self.load = Load::Failed(error.to_string().into());
+                }
+            }
+        }
+        if !finished {
+            let load = if stalled {
+                Load::NotResponding
+            } else {
+                Load::Listing
+            };
+            if self.load != load {
+                self.load = load;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_rows();
+            cx.notify();
+        }
+        if sort {
+            self.sort(cx);
+        }
+        if finished {
+            self.listing = None;
+        }
+        !finished
+    }
+
+    /// Sorts on a thread of the background pool, so a big folder never holds up a frame.
+    fn sort(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        let entries = self.entries.clone();
+        let keys = self.sort_keys.clone();
+        self._sort = cx.spawn(async move |this, cx| {
+            let order = cx
+                .background_executor()
+                .spawn(async move { sort_order(&entries, &keys, false) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                // Names that came in while it sorted go after, until the next sort.
+                let sorted = order.len() as u32;
+                this.order = order;
+                this.order.extend(sorted..this.entries.len() as u32);
+                this.refresh_rows();
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn refresh_rows(&mut self) {
+        let entries = &self.entries;
+        let show_hidden = self.settings.show_hidden;
+        self.rows = self
+            .order
+            .iter()
+            .copied()
+            .filter(|&at| show_hidden || !entries[at as usize].hidden)
+            .collect();
+        if let Some(name) = &self.reselect
+            && let Some(at) = self
+                .rows
+                .iter()
+                .copied()
+                .find(|&at| &entries[at as usize].name == name)
+        {
+            self.reselect = None;
+            self.select_only(at);
+            self.reveal(at);
+        }
+    }
+
+    // --- Remembering ---
+
+    /// Keeps this folder's view and sort, for the next time it's opened.
+    fn remember_view(&mut self) {
+        let kept = FolderView {
+            view: self.view,
+            sort: self.sort_keys.iter().map(|key| (*key).into()).collect(),
+        };
+        self.settings.set_folder_view(&self.path, kept);
+        self.settings.save();
+    }
+
+    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.remember_view();
+        if let Some(at) = self.cursor {
+            self.reveal(at);
+        }
+        cx.notify();
+    }
+
+    /// The folder's items one size bigger or smaller, as Ctrl + wheel does.
+    fn zoom_items(&mut self, by: i32, cx: &mut Context<Self>) {
+        if self.last_zoom.elapsed() < ZOOM_EVERY {
+            return;
+        }
+        self.last_zoom = Instant::now();
+        self.set_view(self.view.step(by), cx);
+    }
+
+    /// The whole window one step bigger or smaller, or back to its size (`by` 0), as
+    /// Ctrl + =, Ctrl + − and Ctrl + 0 do.
+    fn zoom_window(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let now = ZOOMS
+            .iter()
+            .position(|zoom| (zoom - self.settings.zoom).abs() < 0.01)
+            .unwrap_or(3) as i32;
+        let zoom = if by == 0 {
+            1.
+        } else {
+            ZOOMS[(now + by).clamp(0, ZOOMS.len() as i32 - 1) as usize]
+        };
+        self.settings.zoom = zoom;
+        self.settings.save();
+        window.set_zoom(zoom, cx);
+        cx.notify();
+    }
+
+    fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.show_hidden = show;
+        self.settings.save();
+        self.refresh_rows();
+        cx.notify();
+    }
+
+    // --- Selection ---
+
+    fn row_of(&self, at: u32) -> Option<usize> {
+        self.rows.iter().position(|&row| row == at)
+    }
+
+    fn select_only(&mut self, at: u32) {
+        self.selected.clear();
+        self.selected.insert(at);
+        self.cursor = Some(at);
+        self.anchor = Some(at);
+    }
+
+    /// Selects from the anchor to `at`, as Shift does.
+    fn select_range(&mut self, at: u32) {
+        let anchor = self.anchor.unwrap_or(at);
+        let (Some(a), Some(b)) = (self.row_of(anchor), self.row_of(at)) else {
+            return self.select_only(at);
+        };
+        self.selected = self.rows[a.min(b)..=a.max(b)].iter().copied().collect();
+        self.cursor = Some(at);
+    }
+
+    /// Scrolls so the entry at `at` is in view.
+    fn reveal(&self, at: u32) {
+        if let Some(row) = self.row_of(at) {
+            let line = match self.view {
+                view if view.is_details() => row,
+                _ => row / self.per_line.max(1),
+            };
+            self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Moves the keyboard by `by` items (or to an end), selecting as it goes.
+    fn move_cursor(&mut self, to: Move, extend: bool) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() - 1;
+        let now = self.cursor.and_then(|at| self.row_of(at));
+        let row = match (to, now) {
+            (Move::By(_), None) => 0,
+            (Move::By(by), Some(now)) => (now as isize + by).clamp(0, last as isize) as usize,
+            (Move::First, _) => 0,
+            (Move::Last, _) => last,
+        };
+        let at = self.rows[row];
+        if extend {
+            self.select_range(at);
+        } else {
+            self.select_only(at);
+        }
+        self.reveal(at);
+    }
+
+    /// The selected entries' total size, when they're all files with known sizes.
+    fn selected_size(&self) -> Option<u64> {
+        self.selected
+            .iter()
+            .map(|&at| {
+                let entry = &self.entries[at as usize];
+                entry
+                    .meta
+                    .filter(|_| !entry.is_folder())
+                    .map(|meta| meta.size)
+            })
+            .sum()
+    }
+
+    /// An item was clicked: selects it, or opens it on a double click (or a single one, when
+    /// the setting says so).
+    fn clicked(&mut self, at: u32, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let keys = event.modifiers();
+        let plain = !keys.shift && !keys.control;
+        if event.click_count() >= 2 || (plain && self.settings.single_click_opens) {
+            self.open(at, window, cx);
+            return;
+        }
+        if keys.shift {
+            self.select_range(at);
+        } else if keys.control {
+            if !self.selected.remove(&at) {
+                self.selected.insert(at);
+            }
+            self.cursor = Some(at);
+            self.anchor = Some(at);
+        } else {
+            self.select_only(at);
+        }
+        cx.notify();
+    }
+
+    // --- Opening ---
+
+    /// Opens a folder in this window, or a file in its default app.
+    fn open(&mut self, at: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = &self.entries[at as usize];
+        let path = self.path.join(&entry.name);
+        if entry.is_folder() {
+            self.go(path, window, cx);
+        } else if let Err(error) = open_with_default_app(&path) {
+            self.message = Some(format!("Couldn't open it: {error}").into());
+            cx.notify();
+        }
+    }
+
+    // --- Drives ---
+
+    /// Lists the mounted drives, then asks each for its space on a thread of its own: a network
+    /// drive that doesn't answer just never shows its space.
+    fn read_drives(&mut self, cx: &mut Context<Self>) {
+        self.drives = drives()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|drive| (drive, None))
+            .collect();
+        let (send, found) = std::sync::mpsc::channel();
+        for (at, (drive, _)) in self.drives.iter().enumerate() {
+            let (send, path) = (send.clone(), drive.path.clone());
+            std::thread::Builder::new()
+                .name("wayplorer-space".into())
+                .spawn(move || {
+                    if let Ok(space) = space(&path) {
+                        send.send((at, space)).ok();
+                    }
+                })
+                .ok();
+        }
+        drop(send);
+        self._spaces = cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(30) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let mut arrived = Vec::new();
+                let mut all_in = false;
+                loop {
+                    match found.try_recv() {
+                        Ok(space) => arrived.push(space),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            all_in = true;
+                            break;
+                        }
+                    }
+                }
+                if !arrived.is_empty() {
+                    let updated = this.update(cx, |this, cx| {
+                        for (at, space) in arrived {
+                            if let Some(drive) = this.drives.get_mut(at) {
+                                drive.1 = Some(space);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+                }
+                if all_in {
+                    return;
+                }
+            }
+        });
+    }
+
+    // --- The address bar ---
+
+    fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_address = true;
+        let text = self.path.to_string_lossy().into_owned();
+        self.address.update(cx, |address, cx| {
+            address.set_text(&text, cx);
+            address.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn stop_editing_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_address = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn on_address_event(
+        &mut self,
+        _: &Entity<TextArea>,
+        event: &TextAreaEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let TextAreaEvent::Submitted(text) = event else {
+            return;
+        };
+        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        let to = resolve_typed_path(text, &self.path, &home, |name| std::env::var(name).ok());
+        self.stop_editing_address(window, cx);
+        if to.is_dir() {
+            self.go(to, window, cx);
+        } else if to.exists() {
+            if let Err(error) = open_with_default_app(&to) {
+                self.message = Some(format!("Couldn't open it: {error}").into());
+            }
+        } else {
+            self.message = Some(format!("Can't find \"{}\"", to.display()).into());
+        }
+        cx.notify();
+    }
+
+    // --- Sorting ---
+
+    fn set_sort_keys(&mut self, keys: Vec<SortKey>, cx: &mut Context<Self>) {
+        self.sort_keys = keys;
+        self.remember_view();
+        self.sort(cx);
+        cx.notify();
+    }
+
+    /// A column header was clicked: its field goes first, or turns around if it's first.
+    fn sort_by_column(&mut self, field: Field, cx: &mut Context<Self>) {
+        let mut keys = self.sort_keys.clone();
+        match keys.iter().position(|key| key.field == field) {
+            Some(0) => keys[0].descending = !keys[0].descending,
+            Some(at) => {
+                let key = keys.remove(at);
+                keys.insert(0, key);
+            }
+            None => keys.insert(0, SortKey::ascending(field)),
+        }
+        self.set_sort_keys(keys, cx);
+    }
+
+    // --- Toolbar panels ---
+
+    /// Opens `panel`, or closes it if it's open (or was just closed by this very click).
+    fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        let just_closed = self.closed.take().is_some_and(|(closed, at)| {
+            closed == panel && at.elapsed() < Duration::from_millis(300)
+        });
+        self.panel = if self.panel == Some(panel) || just_closed {
+            None
+        } else {
+            Some(panel)
+        };
+        cx.notify();
+    }
+
+    fn close_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panel.take() {
+            self.closed = Some((panel, Instant::now()));
+        }
+        cx.notify();
+    }
+
+    // --- Resizing ---
+
+    fn start_resize(&mut self, what: Resize, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let size = match what {
+            Resize::Sidebar => self.settings.sidebar_width,
+            Resize::Column(at) => self.settings.columns[at],
+            Resize::Preview => self.preview_width(),
+        };
+        self.resizing = Some((what, f32::from(event.position.x), size));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_resize_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((what, from, size)) = self.resizing else {
+            return;
+        };
+        let moved = f32::from(event.position.x) - from;
+        match what {
+            Resize::Sidebar => {
+                self.settings.sidebar_width = (size + moved).clamp(SIDEBAR.0, SIDEBAR.1);
+            }
+            // The preview hangs from the right too.
+            Resize::Preview => {
+                self.settings.preview_width = (size - moved).clamp(PREVIEW.0, PREVIEW.1);
+            }
+            // Columns hang from the right, so dragging their left edge left widens them.
+            Resize::Column(at) => {
+                self.settings.columns[at] = (size - moved).clamp(COLUMN.0, COLUMN.1);
+            }
+        }
+        cx.notify();
+    }
+
+    // --- Keys ---
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keys = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        // Anywhere in the window.
+        match key {
+            "l" if keys.control => return self.edit_address(window, cx),
+            "d" if keys.alt => return self.edit_address(window, cx),
+            "h" if keys.control => return self.set_show_hidden(!self.settings.show_hidden, cx),
+            "p" if keys.alt => {
+                let mode = if self.settings.preview == PreviewMode::Never {
+                    PreviewMode::OnSelection
+                } else {
+                    PreviewMode::Never
+                };
+                return self.set_preview_mode(mode, cx);
+            }
+            "=" | "+" if keys.control => return self.zoom_window(1, window, cx),
+            "-" if keys.control => return self.zoom_window(-1, window, cx),
+            "0" if keys.control => return self.zoom_window(0, window, cx),
+            "escape" if self.editing_address => return self.stop_editing_address(window, cx),
+            "escape" if self.panel.is_some() => return self.close_panel(cx),
+            _ => {}
+        }
+        // Only while the items have the keyboard, so typing in the address bar isn't taken.
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let grid = !self.view.is_details();
+        let line = if grid { self.per_line as isize } else { 1 };
+        let page = if grid { line * 4 } else { 20 };
+        match key {
+            "left" if keys.alt => self.back(window, cx),
+            "right" if keys.alt => self.forward(window, cx),
+            "up" if keys.alt => self.up(window, cx),
+            "backspace" => self.up(window, cx),
+            "f5" => self.refresh(window, cx),
+            "up" => self.move_cursor(Move::By(-line), keys.shift),
+            "down" => self.move_cursor(Move::By(line), keys.shift),
+            "left" if grid => self.move_cursor(Move::By(-1), keys.shift),
+            "right" if grid => self.move_cursor(Move::By(1), keys.shift),
+            "pageup" => self.move_cursor(Move::By(-page), keys.shift),
+            "pagedown" => self.move_cursor(Move::By(page), keys.shift),
+            "home" => self.move_cursor(Move::First, keys.shift),
+            "end" => self.move_cursor(Move::Last, keys.shift),
+            "a" if keys.control => self.selected = self.rows.iter().copied().collect(),
+            "enter" => {
+                if let Some(at) = self.cursor {
+                    self.open(at, window, cx);
+                }
+            }
+            _ => {
+                // Letters jump to the first name starting with what's typed. Other keys (Tab
+                // among them) are left alone.
+                let Some(typed) = event.keystroke.key_char.as_ref().filter(|typed| {
+                    !keys.control
+                        && !keys.alt
+                        && !keys.platform
+                        && !typed.chars().any(char::is_control)
+                }) else {
+                    return;
+                };
+                if self.typed.1.elapsed() > TYPE_AHEAD {
+                    self.typed.0.clear();
+                }
+                self.typed.0.push_str(&typed.to_lowercase());
+                self.typed.1 = Instant::now();
+                let wanted = self.typed.0.clone();
+                if let Some(at) = self.rows.iter().copied().find(|&at| {
+                    self.entries[at as usize]
+                        .name
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .starts_with(&wanted)
+                }) {
+                    self.select_only(at);
+                    self.reveal(at);
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // --- Drawing: toolbar ---
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let nav = |id: &'static str, icon, label: &'static str, enabled: bool| {
+            Button::icon_only(id, icon, label)
+                .style(ButtonStyle::Plain)
+                .size(ButtonSize::Small)
+                .disabled(!enabled)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1p5()
+            .child(
+                nav("back", icons::BACK, "Back", self.history.can_go_back())
+                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+            )
+            .child(
+                nav("forward", icons::FORWARD, "Forward", self.history.can_go_forward())
+                    .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
+            )
+            .child(
+                nav("up", icons::UP, "Up", self.path.parent().is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.up(window, cx))),
+            )
+            .child(
+                nav("refresh", icons::REFRESH, "Refresh", true)
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mx_1()
+                    .when(self.editing_address, |this| this.child(self.address.clone()))
+                    .when(!self.editing_address, |this| this.child(self.breadcrumbs(cx))),
+            )
+            .child(self.panel_button(Panel::View, icons::VIEW, "View", cx))
+            .child(self.panel_button(Panel::Sort, icons::SORT, "Sort", cx))
+            .child(self.panel_button(Panel::Settings, icons::COG, "Settings", cx))
+    }
+
+    /// The path as clickable pieces; clicking beside them types a path instead.
+    fn breadcrumbs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let mut pieces: Vec<(SharedString, PathBuf)> = self
+            .path
+            .ancestors()
+            .map(|ancestor| {
+                (
+                    display_name(ancestor).into_owned().into(),
+                    ancestor.to_path_buf(),
+                )
+            })
+            .collect();
+        pieces.reverse();
+        let last = pieces.len().saturating_sub(1);
+        let hover = theme.control_hover;
+        div()
+            .id("breadcrumbs")
+            .flex()
+            .items_center()
+            .h(px(28.))
+            .px_2()
+            .rounded(px(14.))
+            .rounded_smoothing(1.)
+            .bg(theme.raised)
+            .border_1()
+            .border_color(theme.separator)
+            .overflow_x_hidden()
+            .cursor_text()
+            .on_click(cx.listener(|this, _, window, cx| this.edit_address(window, cx)))
+            .children(pieces.into_iter().enumerate().map(|(index, (name, path))| {
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .when(index > 1, |this| {
+                        this.child(div().px_0p5().text_color(theme.tertiary_label).child("›"))
+                    })
+                    .child(
+                        div()
+                            .id(("crumb", index))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(index == last, |this| {
+                                this.font_weight(waykit::FontWeight::SEMIBOLD)
+                            })
+                            .bg(clear(hover))
+.hover_style(move |style| style.bg(hover))
+.transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.go(path.clone(), window, cx);
+                            })),
+                    )
+            }))
+    }
+
+    /// A toolbar button that opens one of the panels below it.
+    fn panel_button(
+        &self,
+        panel: Panel,
+        icon: &'static [u8],
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = match panel {
+            Panel::View => "view-button",
+            Panel::Sort => "sort-button",
+            Panel::Settings => "settings-button",
+        };
+        let open = self.panel == Some(panel);
+        div()
+            .relative()
+            .child(
+                Button::icon_only(id, icon, label)
+                    .style(ButtonStyle::Plain)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(panel, cx))),
+            )
+            .when(open, |this| {
+                this.child(match panel {
+                    Panel::View => self.view_menu(cx).into_any_element(),
+                    Panel::Sort => {
+                        let content = self.sort_panel(cx).into_any_element();
+                        self.popover(content, cx).into_any_element()
+                    }
+                    Panel::Settings => {
+                        let content = self.settings_panel(cx).into_any_element();
+                        self.popover(content, cx).into_any_element()
+                    }
+                })
+            })
+    }
+
+    fn view_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let close = {
+            let this = this.clone();
+            move |_: &mut Window, cx: &mut App| {
+                this.update(cx, |this, cx| this.close_panel(cx)).ok();
+            }
+        };
+        let now = self.view;
+        Menu::new("view-menu")
+            .title("View")
+            .placement(MenuPlacement::Below)
+            .align(MenuAlign::End)
+            .items(View::ALL.into_iter().map(|view| {
+                let this = this.clone();
+                MenuItem::new(view.label(), move |_, cx| {
+                    this.update(cx, |this, cx| {
+                        this.panel = None;
+                        this.set_view(view, cx);
+                    })
+                    .ok();
+                })
+                .checked(view == now)
+            }))
+            .on_dismiss(close)
+    }
+
+    /// A panel under a toolbar button, like a menu, closed by a click outside it.
+    fn popover(&self, content: waykit::AnyElement, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let this = cx.entity().downgrade();
+        let panel = div()
+            .id("popover")
+            .w(px(POPOVER_INNER + 24.))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(14.))
+            .rounded_smoothing(1.)
+            .bg(theme.glass)
+            .backdrop_blur(px(30.))
+            .border_1()
+            .border_color(theme.separator)
+            .shadow_lg()
+            .occlude()
+            .text_size(px(13.))
+            .on_mouse_down_out(move |_, _, cx| {
+                this.update(cx, |this, cx| this.close_panel(cx)).ok();
+            })
+            .child(content);
+        div().absolute().bottom_0().right_0().child(
+            deferred(
+                anchored()
+                    .anchor(Anchor::TopRight)
+                    .offset(point(px(0.), px(8.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(panel),
+            )
+            .priority(2_000),
+        )
+    }
+
+    /// The sort chips: each key with its direction, in the order they apply.
+    fn sort_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let missing: Vec<Field> = Field::ALL
+            .into_iter()
+            .filter(|field| !self.sort_keys.iter().any(|key| key.field == *field))
+            .collect();
+        let (control, hover, active, dropping) = (
+            theme.control,
+            theme.control_hover,
+            theme.control_active,
+            theme.selection,
+        );
+        let secondary = theme.secondary_label;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(waykit::FontWeight::SEMIBOLD)
+                    .child("Sort by"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .text_size(px(12.))
+                    .children(self.sort_keys.iter().enumerate().map(|(at, key)| {
+                        let key = *key;
+                        div()
+                            .id(("chip", at))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .h(px(26.))
+                            .pl_2p5()
+                            .pr_1()
+                            .rounded(px(13.))
+                            .rounded_smoothing(1.)
+                            .bg(control)
+                            .bg(clear(hover))
+.hover_style(move |style| style.bg(hover))
+.transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+                            .cursor_pointer()
+                            .child(format!(
+                                "{} {}",
+                                key.field.label(),
+                                if key.descending { "↓" } else { "↑" }
+                            ))
+                            // Clicking turns it around.
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut keys = this.sort_keys.clone();
+                                keys[at].descending = !keys[at].descending;
+                                this.set_sort_keys(keys, cx);
+                            }))
+                            // Dragged onto another chip, it takes that chip's place.
+                            .on_drag(ChipDrag(at, key.field.label()), |drag, _, _, cx| {
+                                cx.new(|_| drag.clone())
+                            })
+                            .on_drag_over::<ChipDrag>(move |style, _, _, _| style.bg(dropping))
+                            .on_drop(cx.listener(move |this, drag: &ChipDrag, _, cx| {
+                                let mut keys = this.sort_keys.clone();
+                                let key = keys.remove(drag.0);
+                                keys.insert(at.min(keys.len()), key);
+                                this.set_sort_keys(keys, cx);
+                            }))
+                            .child(
+                                div()
+                                    .id(("remove-chip", at))
+                                    .rounded_full()
+                                    .p_0p5()
+                                    .hover_style(move |style| style.bg(active))
+                                    .child(
+                                        svg()
+                                            .data(icons::CLOSE)
+                                            .size(px(10.))
+                                            .text_color(secondary),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let mut keys = this.sort_keys.clone();
+                                        keys.remove(at);
+                                        this.set_sort_keys(keys, cx);
+                                    })),
+                            )
+                    })),
+            )
+            .when(!missing.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .text_size(px(12.))
+                        .text_color(secondary)
+                        .children(missing.into_iter().map(|field| {
+                            div()
+                                .id(SharedString::from(format!("add-{}", field.label())))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(24.))
+                                .px_2()
+                                .rounded(px(12.))
+                                .rounded_smoothing(1.)
+                                .border_1()
+                                .border_color(control)
+                                .bg(clear(hover))
+.hover_style(move |style| style.bg(hover))
+.transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+                                .cursor_pointer()
+                                .child(
+                                    svg()
+                                        .data(icons::PLUS)
+                                        .size(px(10.))
+                                        .text_color(secondary),
+                                )
+                                .child(field.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut keys = this.sort_keys.clone();
+                                    keys.push(SortKey::ascending(field));
+                                    this.set_sort_keys(keys, cx);
+                                }))
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(secondary)
+                    .child("Keys apply in turn. Click one to flip it, drag it to reorder."),
+            )
+    }
+
+    fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let this = cx.entity().downgrade();
+        let row = |id: &'static str,
+                   label: &'static str,
+                   on: bool,
+                   set: fn(&mut Self, bool, &mut Context<Self>)| {
+            let this = this.clone();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(label)
+                .child(
+                    Toggle::new(id, on)
+                        .size(ButtonSize::Mini)
+                        .on_change(move |on, _, cx| {
+                            this.update(cx, |this, cx| set(this, on, cx)).ok();
+                        }),
+                )
+        };
+        let choice = |id: &'static str,
+                      label: &'static str,
+                      choices: Vec<&'static str>,
+                      picked: usize,
+                      set: fn(&mut Self, usize, &mut Context<Self>)| {
+            let this = this.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(label)
+                .child(
+                    SegmentedControl::new(id, choices.clone(), picked)
+                        .size(ButtonSize::Small)
+                        // The panel's width, shared out, so it never runs past the edge.
+                        .segment_width((POPOVER_INNER - 12.) / choices.len().max(1) as f32)
+                        .label(label)
+                        .on_pick(move |at, _, cx| {
+                            this.update(cx, |this, cx| set(this, at, cx)).ok();
+                        }),
+                )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .font_weight(waykit::FontWeight::SEMIBOLD)
+                    .child("Settings"),
+            )
+            .child(row(
+                "show-hidden",
+                "Show hidden files",
+                self.settings.show_hidden,
+                |this, on, cx| this.set_show_hidden(on, cx),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child("Preview panel")
+                    .child(
+                        SegmentedControl::new(
+                            "preview-mode",
+                            PreviewMode::ALL.map(PreviewMode::label),
+                            PreviewMode::ALL
+                                .iter()
+                                .position(|mode| *mode == self.settings.preview)
+                                .unwrap_or(1),
+                        )
+                        .size(ButtonSize::Small)
+                        .label("Preview panel")
+                        .on_pick({
+                            let this = this.clone();
+                            move |at, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.set_preview_mode(PreviewMode::ALL[at], cx)
+                                })
+                                .ok();
+                            }
+                        }),
+                    ),
+            )
+            .child(choice(
+                "preview-style",
+                "Preview shows",
+                PreviewStyle::ALL.map(PreviewStyle::label).to_vec(),
+                PreviewStyle::ALL
+                    .iter()
+                    .position(|style| *style == self.settings.preview_style)
+                    .unwrap_or(0),
+                |this, at, cx| {
+                    this.settings.preview_style = PreviewStyle::ALL[at];
+                    this.settings.save();
+                    cx.notify();
+                },
+            ))
+            .child(choice(
+                "fit",
+                "When files don't fit",
+                Fit::ALL.map(Fit::label).to_vec(),
+                Fit::ALL
+                    .iter()
+                    .position(|fit| *fit == self.settings.fit)
+                    .unwrap_or(0),
+                |this, at, cx| {
+                    this.settings.fit = Fit::ALL[at];
+                    this.settings.save();
+                    cx.notify();
+                },
+            ))
+            .child(row(
+                "single-click",
+                "Open with a single click",
+                self.settings.single_click_opens,
+                |this, on, cx| {
+                    this.settings.single_click_opens = on;
+                    this.settings.save();
+                    cx.notify();
+                },
+            ))
+            .child(row(
+                "remember-views",
+                "Each folder keeps its own view",
+                self.settings.remember_views,
+                |this, on, cx| {
+                    this.settings.remember_views = on;
+                    this.settings.save();
+                    cx.notify();
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.secondary_label)
+                    .child(
+                        "Ctrl + H shows hidden files. Ctrl + wheel changes the icon size, \
+                         Ctrl + = and Ctrl + − zoom the window.",
+                    ),
+            )
+    }
+
+    // --- Drawing: sidebar ---
+
+    /// Quick access and the drives, as in Explorer's navigation pane.
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let heading = |text: &'static str| {
+            div()
+                .px_2()
+                .pt_3()
+                .pb_1()
+                .text_size(px(11.))
+                .font_weight(waykit::FontWeight::SEMIBOLD)
+                .text_color(theme.secondary_label)
+                .child(text)
+        };
+        let (active, hover, accent, secondary) = (
+            theme.control_active,
+            theme.control_hover,
+            theme.accent,
+            theme.secondary_label,
+        );
+        // One hover and click target for everything about a place, its space bar included.
+        let item = |id: (&'static str, usize), path: PathBuf, here: bool| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .px_2()
+                .py_1()
+                .rounded(px(7.))
+                .rounded_smoothing(1.)
+                .when(here, |this| this.bg(active))
+                .when(!here, |this| this.bg(clear(hover))
+.hover_style(move |style| style.bg(hover))
+.transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out))))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.go(path.clone(), window, cx)
+                }))
+        };
+        let label = |icon: &'static [u8], name: SharedString| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(20.))
+                .child(
+                    svg()
+                        .data(icon)
+                        .flex_none()
+                        .size(px(16.))
+                        .text_color(accent),
+                )
+                .child(div().truncate().child(name))
+        };
+        div()
+            .id("sidebar")
+            .flex_none()
+            .w(px(self.settings.sidebar_width))
+            .h_full()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_2()
+            .child(heading("Quick access"))
+            .children(self.places.iter().enumerate().map(|(at, place)| {
+                let icon = match (at, place.name.as_str()) {
+                    (0, _) => icons::PLACE_HOME,
+                    (_, "Desktop") => icons::PLACE_DESKTOP,
+                    (_, "Downloads") => icons::PLACE_DOWNLOADS,
+                    (_, "Documents") => icons::PLACE_DOCUMENTS,
+                    (_, "Pictures") => icons::PLACE_PICTURES,
+                    (_, "Music") => icons::PLACE_MUSIC,
+                    (_, "Videos") => icons::PLACE_VIDEOS,
+                    _ => icons::PLACE_FOLDER,
+                };
+                item(("place", at), place.path.clone(), place.path == self.path)
+                    .child(label(icon, place.name.clone().into()))
+            }))
+            .when(!self.drives.is_empty(), |this| this.child(heading("Drives")))
+            .children(self.drives.iter().enumerate().map(|(at, (drive, space))| {
+                let icon = if drive.network {
+                    icons::PLACE_NETWORK
+                } else {
+                    icons::PLACE_DRIVE
+                };
+                item(("drive", at), drive.path.clone(), drive.path == self.path)
+                    .gap(px(7.))
+                    .child(label(icon, drive.name.clone().into()))
+                    .when_some(*space, |this, space| {
+                        let used = 1. - space.free as f32 / space.total.max(1) as f32;
+                        this.child(
+                            div()
+                                .pl(px(24.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(ProgressBar::new(("space", at), used))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(secondary)
+                                        .child(format!(
+                                            "{} free of {}",
+                                            format::size(space.free),
+                                            format::size(space.total)
+                                        )),
+                                ),
+                        )
+                    })
+            }))
+    }
+
+    /// The strip between the sidebar and the files, dragged to resize the sidebar.
+    fn sidebar_edge(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let accent = theme.accent;
+        let dragging = self.resizing.is_some_and(|(what, ..)| what == Resize::Sidebar);
+        div()
+            .id("sidebar-edge")
+            .flex_none()
+            .w(px(EDGE))
+            .h_full()
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .group("edge")
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(if dragging { accent } else { clear(accent) })
+                    .group_hover_style("edge", move |style| style.bg(accent))
+                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.start_resize(Resize::Sidebar, event, cx)
+                }),
+            )
+    }
+
+    // --- The preview panel ---
+
+    fn set_preview_mode(&mut self, mode: PreviewMode, cx: &mut Context<Self>) {
+        self.settings.preview = mode;
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// The preview's width: the one it was given, but never so narrow, while a video shows,
+    /// that the video's controls stop fitting.
+    fn preview_width(&self) -> f32 {
+        if self.preview_video.is_some() {
+            self.settings.preview_width.max(VIDEO_PREVIEW)
+        } else {
+            self.settings.preview_width
+        }
+    }
+
+    fn preview_shown(&self) -> bool {
+        match self.settings.preview {
+            PreviewMode::Always => true,
+            PreviewMode::OnSelection => !self.selected.is_empty(),
+            PreviewMode::Never => false,
+        }
+    }
+
+    /// The one selected file, when exactly one is.
+    fn only_selected(&self) -> Option<&Entry> {
+        let mut selected = self.selected.iter();
+        let at = *selected.next()?;
+        selected.next().is_none().then(|| &self.entries[at as usize])
+    }
+
+    /// Makes a player for the selected video, keeps it while it stays selected, and lets go of
+    /// it (stopping it) when something else is.
+    fn update_preview_video(&mut self, cx: &mut Context<Self>) {
+        let showing = (self.selected.len() == 1)
+            .then(|| self.selected.first().copied())
+            .flatten();
+        if self.preview_for != showing {
+            self.preview_for = showing;
+            self.preview_zoom = 1.;
+            self.zoom_target = 1.;
+            self.zoom_anchor = None;
+            self.preview_offset = (0., 0.);
+            self.panning = None;
+            self.load_preview_content(showing, cx);
+        }
+        let wanted = self
+            .preview_shown()
+            .then(|| self.only_selected())
+            .flatten()
+            .filter(|entry| !entry.is_folder() && FileKind::of(&entry.name) == FileKind::Video)
+            .map(|entry| (self.path.join(&entry.name), entry.name.clone()));
+        match wanted {
+            Some((path, _)) if self.preview_video.as_ref().is_some_and(|(now, _)| *now == path) => {}
+            Some((path, name)) => {
+                let source = path.to_string_lossy().into_owned();
+                let player = cx.new(|cx| VideoPlayer::new(source, cx));
+                let controls = cx.new(|cx| {
+                    let mut controls = VideoControls::new(player, cx);
+                    controls.set_title(Some(name.to_string_lossy().into_owned()), cx);
+                    controls
+                });
+                self.preview_video = Some((path, controls));
+            }
+            None => self.preview_video = None,
+        }
+    }
+
+    /// Reads what's inside the selected file, off the window's thread: the start of a text
+    /// file, or an archive's list of entries.
+    fn load_preview_content(&mut self, showing: Option<u32>, cx: &mut Context<Self>) {
+        self.preview_text = None;
+        self.preview_archive = None;
+        self._preview_load = Task::ready(());
+        let Some(at) = showing else { return };
+        let entry = &self.entries[at as usize];
+        if entry.is_folder() {
+            return;
+        }
+        let path = self.path.join(&entry.name);
+        let size = entry.meta.map_or(0, |meta| meta.size);
+        if archive::can_list(&entry.name) {
+            self._preview_load = cx.spawn(async move |this, cx| {
+                let listed = cx
+                    .background_executor()
+                    .spawn(async move { archive::list(&path) })
+                    .await
+                    .map_err(|error| SharedString::from(error.to_string()));
+                this.update(cx, |this, cx| {
+                    if this.preview_for == Some(at) {
+                        this.preview_archive = Some(listed);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+        } else if matches!(
+            FileKind::of(&entry.name),
+            FileKind::Code | FileKind::Text | FileKind::Diff
+        ) && size < 16 * 1024 * 1024
+        {
+            self._preview_load = cx.spawn(async move |this, cx| {
+                let text = cx
+                    .background_executor()
+                    .spawn(async move { read_text_start(&path) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.preview_for == Some(at) {
+                        this.preview_text = text.map(SharedString::from);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+        }
+    }
+
+    /// Whether the preview shows only the content, with no details under it.
+    fn content_only(&self) -> bool {
+        match self.settings.preview_style {
+            PreviewStyle::ContentOnly => true,
+            PreviewStyle::WithDetails => false,
+            PreviewStyle::Automatic => self.only_selected().is_some_and(|entry| {
+                !entry.is_folder()
+                    && (self.preview_video.is_some()
+                        || is_picture(&entry.name)
+                        || self.preview_text.is_some())
+            }),
+        }
+    }
+
+    /// An archive's entries, each draggable out to other apps (taken out as it leaves).
+    fn archive_view(&self, archive_path: PathBuf, cx: &Context<Self>) -> waykit::AnyElement {
+        let theme = cx.theme();
+        let (secondary, hover) = (theme.secondary_label, theme.control_hover);
+        let mut page = theme.label;
+        page.alpha = 0.2;
+        let entries = match &self.preview_archive {
+            Some(Ok(entries)) => entries,
+            Some(Err(error)) => {
+                return div()
+                    .p_3()
+                    .text_color(secondary)
+                    .child(format!("Couldn't look inside it: {error}"))
+                    .into_any_element();
+            }
+            None => return Spinner::new("archive-loading").into_any_element(),
+        };
+        const SHOWN: usize = 1_000;
+        let more = entries.len().saturating_sub(SHOWN);
+        div()
+            .id("archive-preview")
+            .size_full()
+            .overflow_y_scroll()
+            .p_1()
+            .text_size(px(12.))
+            .children(entries.iter().take(SHOWN).enumerate().map(|(at, entry)| {
+                let trimmed = entry.name.trim_end_matches('/');
+                let depth = trimmed.matches('/').count() as f32;
+                let short: SharedString =
+                    trimmed.rsplit('/').next().unwrap_or(trimmed).to_string().into();
+                let drag = ArchiveDrag {
+                    archive: archive_path.clone(),
+                    name: entry.name.clone(),
+                    label: short.clone(),
+                };
+                div()
+                    .id(("archived", at))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(24.))
+                    .pl(px(6. + depth * 14.))
+                    .pr_2()
+                    .rounded(px(6.))
+                    .rounded_smoothing(1.)
+                    .hover_style(move |style| style.bg(hover))
+                    .child(if entry.folder {
+                        svg()
+                            .data(icons::FOLDER)
+                            .flex_none()
+                            .size(px(15.))
+                            .text_color(theme.accent)
+                            .into_any_element()
+                    } else {
+                        file_icon(std::ffi::OsStr::new(short.as_ref()), 16., page, None)
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(short))
+                    .when(!entry.folder, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_color(secondary)
+                                .child(format::size(entry.size)),
+                        )
+                        .cursor_grab()
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .external_drag_payload(|drag: &ArchiveDrag, _, _| {
+                            let path = archive::extract(&drag.archive, &drag.name).ok()?;
+                            Some(ExternalDragPayload::Files(FileDragPaths::new([(path, false)])))
+                        })
+                    })
+            }))
+            .when(more > 0 || entries.len() >= archive::MOST, |this| {
+                this.child(
+                    div()
+                        .p_2()
+                        .text_color(secondary)
+                        .child(format!("…and {more} more")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The start of a text file, in a fixed-width font.
+    fn text_view(&self, text: SharedString, cx: &Context<Self>) -> waykit::AnyElement {
+        div()
+            .id("text-preview")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .font_family("Noto Sans Mono")
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .text_color(cx.theme().label)
+            .child(text)
+            .into_any_element()
+    }
+
+    /// The strip on the preview's left edge, dragged to resize it.
+    fn preview_edge(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let accent = cx.theme().accent;
+        let dragging = self.resizing.is_some_and(|(what, ..)| what == Resize::Preview);
+        div()
+            .id("preview-edge")
+            .flex_none()
+            .w(px(EDGE))
+            .h_full()
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .group("preview-edge")
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(if dragging { accent } else { clear(accent) })
+                    .group_hover_style("preview-edge", move |style| style.bg(accent))
+                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.start_resize(Resize::Preview, event, cx)
+                }),
+            )
+    }
+
+    /// Zooms the preview by the wheel's `amount`, toward the point under the pointer at `at`.
+    /// The zoom eases there over a few frames (see `step_zoom`), that point pinned under the
+    /// pointer all the way, so nothing slides sideways.
+    fn zoom_preview(&mut self, at: (f32, f32), amount: f32, cx: &mut Context<Self>) {
+        let (left, top, width, height) = self.stage.get();
+        let pointer = (at.0 - left, at.1 - top);
+        let target = (self.zoom_target * (amount * 0.0035).exp()).clamp(1., 16.);
+        if (target - self.zoom_target).abs() < 0.0001 {
+            return;
+        }
+        self.pin_zoom(pointer, width, height);
+        self.zoom_target = target;
+        cx.notify();
+    }
+
+    /// Pins the zoom to `pointer` on the stage: the part of the picture under it now stays
+    /// under it while the zoom changes.
+    fn pin_zoom(&mut self, pointer: (f32, f32), width: f32, height: f32) {
+        let (x, y) = self.preview_offset;
+        let zoom = self.preview_zoom;
+        let fraction = (
+            (pointer.0 - x) / (width * zoom).max(1.),
+            (pointer.1 - y) / (height * zoom).max(1.),
+        );
+        self.zoom_anchor = Some((pointer, fraction));
+        self.zoom_tick = Instant::now();
+    }
+
+    /// Eases the shown zoom toward its target, once a frame while it's on its way.
+    fn step_zoom(&mut self, window: &mut Window) {
+        let Some((pointer, fraction)) = self.zoom_anchor else {
+            return;
+        };
+        let elapsed = self.zoom_tick.elapsed().as_secs_f32();
+        self.zoom_tick = Instant::now();
+        // About 70 ms to cover most of the way, whatever the frame rate.
+        let share = 1. - (-elapsed / 0.07).exp();
+        let mut zoom = self.preview_zoom + (self.zoom_target - self.preview_zoom) * share;
+        let done = (self.zoom_target - zoom).abs() < 0.0005;
+        if done {
+            zoom = self.zoom_target;
+            self.zoom_anchor = None;
+        } else {
+            window.request_animation_frame();
+        }
+        self.preview_zoom = zoom;
+        let (.., width, height) = self.stage.get();
+        self.preview_offset = self.clamp_offset((
+            pointer.0 - fraction.0 * width * zoom,
+            pointer.1 - fraction.1 * height * zoom,
+        ));
+    }
+
+    /// Keeps zoomed content covering the stage, never pulled off its edges.
+    fn clamp_offset(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let (.., width, height) = self.stage.get();
+        let zoom = self.preview_zoom;
+        (
+            x.clamp(width - width * zoom, 0.),
+            y.clamp(height - height * zoom, 0.),
+        )
+    }
+
+    /// A picture, zoomed with the wheel where the pointer is, dragged around once zoomed, and
+    /// put back with a double click.
+    fn picture_stage(&self, path: PathBuf, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (x, y) = self.preview_offset;
+        let zoom = self.preview_zoom;
+        let this = cx.entity().downgrade();
+        let stage = self.stage.clone();
+        div()
+            .id("picture-stage")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .when(zoom > 1., |this| this.cursor_grab())
+            .child(
+                img(path)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(relative(zoom))
+                    .h(relative(zoom))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        stage.set((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        ));
+                        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && !event.modifiers.control
+                                && bounds.contains(&event.position)
+                            {
+                                let amount = f32::from(event.delta.pixel_delta(px(20.)).y);
+                                let at = (f32::from(event.position.x), f32::from(event.position.y));
+                                this.update(cx, |this, cx| this.zoom_preview(at, amount, cx))
+                                    .ok();
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        // Eases back to fitting, from the middle.
+                        let (.., width, height) = this.stage.get();
+                        this.pin_zoom((width / 2., height / 2.), width, height);
+                        this.zoom_target = 1.;
+                    } else if this.preview_zoom > 1. {
+                        let at = (f32::from(event.position.x), f32::from(event.position.y));
+                        // Dragging takes over from any zoom on its way.
+                        this.zoom_target = this.preview_zoom;
+                        this.zoom_anchor = None;
+                        this.panning = Some((at, this.preview_offset));
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// What's selected, big: a picture shows itself (and zooms), a video plays, other files show
+    /// their icon. With details, its name, kind, size and dates follow. With nothing selected,
+    /// the folder itself.
+    fn preview_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let width = self.preview_width();
+        let only_content = self.content_only();
+        let stage = width - 32.;
+        let (secondary, raised, accent) = (theme.secondary_label, theme.raised, theme.accent);
+        let mut page = theme.label;
+        page.alpha = 0.2;
+        let detail = |name: &'static str, value: String| {
+            div()
+                .flex()
+                .justify_between()
+                .gap_3()
+                .text_size(px(12.))
+                .child(div().flex_none().text_color(secondary).child(name))
+                .child(div().min_w_0().truncate().text_right().child(value))
+        };
+        let title = |text: String| {
+            div()
+                .text_size(px(15.))
+                .font_weight(waykit::FontWeight::SEMIBOLD)
+                .child(text)
+        };
+        // Where the content goes: the whole panel when it's content only.
+        let frame = |content: waykit::AnyElement| {
+            div()
+                .w_full()
+                .when(only_content, |this| this.flex_1().min_h_0())
+                .when(!only_content, |this| this.flex_none().h(px(stage * 0.75)))
+                .rounded(px(10.))
+                .rounded_smoothing(1.)
+                .overflow_hidden()
+                .bg(raised)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(content)
+        };
+        let panel = div()
+            .id("preview")
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .when(!only_content, |this| this.overflow_y_scroll())
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3();
+        let big = (stage * 0.55).min(160.);
+        let selected: Vec<(u32, &Entry)> = self
+            .selected
+            .iter()
+            .map(|&at| (at, &self.entries[at as usize]))
+            .collect();
+        match selected.as_slice() {
+            [] => {
+                let count = self.rows.len();
+                panel
+                    .child(frame(
+                        svg()
+                            .data(icons::FOLDER)
+                            .size(px(big))
+                            .text_color(accent)
+                            .into_any_element(),
+                    ))
+                    .when(!only_content, |this| {
+                        this.child(title(display_name(&self.path).into_owned()))
+                            .child(detail(
+                                "Items",
+                                if count == 1 {
+                                    "1 item".into()
+                                } else {
+                                    format!("{count} items")
+                                },
+                            ))
+                            .child(detail("Where", self.path.to_string_lossy().into_owned()))
+                    })
+            }
+            [(_, entry)] => {
+                let path = self.path.join(&entry.name);
+                let kind = FileKind::of(&entry.name);
+                let content = if let Some((_, controls)) = &self.preview_video {
+                    div().size_full().child(controls.clone()).into_any_element()
+                } else if entry.is_folder() {
+                    svg()
+                        .data(icons::FOLDER)
+                        .size(px(big))
+                        .text_color(accent)
+                        .into_any_element()
+                } else if kind == FileKind::Image && is_picture(&entry.name) {
+                    self.picture_stage(path, cx).into_any_element()
+                } else if let Some(text) = self.preview_text.clone() {
+                    self.text_view(text, cx)
+                } else if self.preview_archive.is_some() {
+                    self.archive_view(path.clone(), cx)
+                } else {
+                    file_icon(&entry.name, big, page, None)
+                };
+                let meta = entry.meta;
+                panel.child(frame(content)).when(!only_content, |this| {
+                    this.child(title(entry.name.to_string_lossy().into_owned()))
+                        .child(detail("Kind", format::kind(entry)))
+                        .when_some(meta.filter(|_| !entry.is_folder()), |this, meta| {
+                            this.child(detail("Size", format::size(meta.size)))
+                        })
+                        .when_some(meta.and_then(|meta| meta.modified), |this, modified| {
+                            this.child(detail("Modified", format::date(modified)))
+                        })
+                        .child(detail("Where", self.path.to_string_lossy().into_owned()))
+                })
+            }
+            many => {
+                let size: u64 = many
+                    .iter()
+                    .filter(|(_, entry)| !entry.is_folder())
+                    .filter_map(|(_, entry)| entry.meta.map(|meta| meta.size))
+                    .sum();
+                let folders = many.iter().filter(|(_, entry)| entry.is_folder()).count();
+                panel
+                    .child(frame(file_icon(std::ffi::OsStr::new(""), big, page, None)))
+                    .child(title(format!("{} items", many.len())))
+                    .when(!only_content, |this| {
+                        this.when(folders > 0, |this| {
+                            this.child(detail("Folders", folders.to_string()))
+                        })
+                        .child(detail("Size of the files", format::size(size)))
+                    })
+            }
+        }
+    }
+
+    // --- Drawing: the items ---
+
+    /// The Details view's column titles. Clicking one sorts by it; the thin lines between
+    /// them are dragged to resize the columns.
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let first = self.sort_keys.first().copied();
+        let (label, line, accent) = (theme.label, theme.separator, theme.accent);
+        let widths = self.settings.columns;
+        let resizing = self.resizing.map(|(what, ..)| what);
+        let title = |id: &'static str, text: &'static str, field: Field, cx: &Context<Self>| {
+            let arrow = match first {
+                Some(key) if key.field == field => {
+                    if key.descending {
+                        " ↓"
+                    } else {
+                        " ↑"
+                    }
+                }
+                _ => "",
+            };
+            div()
+                .id(id)
+                .min_w_0()
+                .px_2()
+                .truncate()
+                .cursor_pointer()
+                .hover_style(move |style| style.text_color(label))
+                .child(format!("{text}{arrow}"))
+                .on_click(cx.listener(move |this, _, _, cx| this.sort_by_column(field, cx)))
+        };
+        // A short rounded line on a column's left edge, wider and in the accent color while
+        // it's hovered or dragged.
+        let divider = |at: usize, cx: &Context<Self>| {
+            let group: SharedString = format!("divider-{at}").into();
+            let dragging = resizing == Some(Resize::Column(at));
+            div()
+                .id(("divider", at))
+                .absolute()
+                .left(px(-5.))
+                .top_0()
+                .bottom_0()
+                .w(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .group(group.clone())
+                .child(
+                    div()
+                        .w(px(if dragging { 2. } else { 1. }))
+                        .h(px(14.))
+                        .rounded_full()
+                        .bg(if dragging { accent } else { line })
+                        .group_hover_style(group, move |style| style.bg(accent).w(px(2.))),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.start_resize(Resize::Column(at), event, cx)
+                    }),
+                )
+        };
+        let column = |at: usize, id, text, field, cx: &Context<Self>| {
+            div()
+                .relative()
+                .flex_shrink(1.)
+                .min_w(px(MIN_COLUMN))
+                .w(px(widths[at]))
+                .h_full()
+                .flex()
+                .items_center()
+                .when(at == 2, |this| this.justify_end())
+                .child(title(id, text, field, cx))
+                .child(divider(at, cx))
+        };
+        div()
+            .flex()
+            .items_center()
+            .h(px(28.))
+            .px_1()
+            .border_b_1()
+            .border_color(theme.separator)
+            .text_size(px(12.))
+            .text_color(theme.secondary_label)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(MIN_NAME))
+                    .pl(px(26.))
+                    .child(title("col-name", "Name", Field::Name, cx)),
+            )
+            .child(column(0, "col-date", "Date modified", Field::Modified, cx))
+            .child(column(1, "col-type", "Type", Field::Type, cx))
+            .child(column(2, "col-size", "Size", Field::Size, cx))
+    }
+
+    /// What's shown instead of items: listing, empty, not responding, or failed.
+    fn empty(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.rows.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (message, spinner): (SharedString, bool) = match &self.load {
+            Load::Listing => ("".into(), true),
+            Load::NotResponding => (
+                "This folder isn't responding. It may be a disconnected drive.".into(),
+                true,
+            ),
+            Load::Ready if self.entries.is_empty() => ("This folder is empty.".into(), false),
+            Load::Ready => ("Only hidden files are here. Ctrl+H shows them.".into(), false),
+            Load::Failed(error) => (format!("Couldn't open this folder: {error}").into(), false),
+        };
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(theme.secondary_label)
+                .when(spinner, |this| this.child(Spinner::new("listing")))
+                .child(message)
+                .when(self.load == Load::NotResponding, |this| {
+                    this.child(
+                        Button::new("retry", "Try again").on_click(
+                            cx.listener(|this, _, window, cx| this.refresh(window, cx)),
+                        ),
+                    )
+                }),
+        )
+    }
+
+    fn details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (accent, on_accent, hover) = (theme.accent, theme.on_accent, theme.control_hover);
+        let (secondary_color, label_color) = (theme.secondary_label, theme.label);
+        let widths = self.settings.columns;
+        let (row_height, icon_size, text_size) = row_size(self.view);
+        let mut page = theme.label;
+        page.alpha = 0.2;
+        uniform_list(
+            "rows",
+            self.rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|row| {
+                        let at = *this.rows.get(row)?;
+                        let entry = &this.entries[at as usize];
+                        let folder = entry.is_folder();
+                        let selected = this.selected.contains(&at);
+                        let meta = entry.meta;
+                        // The selected row is the accent color, with its text on it.
+                        let (label, secondary, icon) = if selected {
+                            (on_accent, on_accent, on_accent)
+                        } else if folder {
+                            (label_color, secondary_color, accent)
+                        } else {
+                            (label_color, secondary_color, secondary_color)
+                        };
+                        // A fixed column's cell: cut short with "…" when it's narrow.
+                        let cell = |at: usize, text: String| {
+                            div()
+                                .flex_shrink(1.)
+                                .w(px(widths[at]))
+                                .min_w(px(MIN_COLUMN))
+                                .px_2()
+                                .truncate()
+                                .when(at == 2, |this| this.text_right())
+                                .text_color(secondary)
+                                .child(text)
+                        };
+                        Some(
+                            div()
+                                .id(("row", at as usize))
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .overflow_hidden()
+                                .h(px(row_height))
+                                .text_size(px(text_size))
+                                .rounded(px(6.))
+                                .rounded_smoothing(1.)
+                                .when(selected, |this| this.bg(accent))
+// An instant hover on the files: a fade felt heavy here.
+.when(!selected, |this| this.hover_style(move |style| style.bg(hover)))
+                                
+                                .when(entry.hidden, |this| this.opacity(0.6))
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        this.clicked(at, event, window, cx)
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w(px(MIN_NAME))
+                                        .overflow_hidden()
+                                        .pl_2()
+                                        .child(if folder {
+                                            svg()
+                                                .data(icons::FOLDER)
+                                                .flex_none()
+                                                .size(px(icon_size))
+                                                .text_color(icon)
+                                                .into_any_element()
+                                        } else {
+                                            file_icon(
+                                                &entry.name,
+                                                icon_size,
+                                                page,
+                                                selected.then_some(on_accent),
+                                            )
+                                        })
+                                        .child(div().min_w_0().truncate().text_color(label).child(
+                                            SharedString::from(
+                                                entry.name.to_string_lossy().into_owned(),
+                                            ),
+                                        )),
+                                )
+                                .child(cell(
+                                    0,
+                                    meta.and_then(|meta| meta.modified)
+                                        .map(format::date)
+                                        .unwrap_or_default(),
+                                ))
+                                .child(cell(1, format::kind(entry)))
+                                .child(cell(
+                                    2,
+                                    match meta {
+                                        Some(meta) if !folder => format::size(meta.size),
+                                        _ => String::new(),
+                                    },
+                                )),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .smooth_scroll()
+        .size_full()
+        .px_1()
+        .py_1()
+    }
+
+    /// The Icons views: items in lines across, as many as fit; long names wrap under big icons.
+    fn icons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (accent, on_accent, hover) = (theme.accent, theme.on_accent, theme.control_hover);
+        let (secondary_color, label_color) = (theme.secondary_label, theme.label);
+        let per_line = self.per_line.max(1);
+        let lines = self.rows.len().div_ceil(per_line);
+        let size = cell(self.view);
+        let item_width = self.cell_width;
+        let preview = matches!(
+            self.view,
+            View::MediumIcons | View::LargeIcons | View::ExtraLargeIcons
+        );
+        let mut page = theme.label;
+        page.alpha = 0.2;
+        uniform_list(
+            "lines",
+            lines,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|line| {
+                        let first = line * per_line;
+                        let last = (first + per_line).min(this.rows.len());
+                        div()
+                            .id(("line", line))
+                            .flex()
+                            .w_full()
+                            .h(px(size.height + 4.))
+                            .children((first..last).map(|row| {
+                                let at = this.rows[row];
+                                let entry = &this.entries[at as usize];
+                                let folder = entry.is_folder();
+                                let selected = this.selected.contains(&at);
+                                let (label, icon) = if selected {
+                                    (on_accent, on_accent)
+                                } else if folder {
+                                    (label_color, accent)
+                                } else {
+                                    (label_color, secondary_color)
+                                };
+                                let name = SharedString::from(
+                                    entry.name.to_string_lossy().into_owned(),
+                                );
+                                div()
+                                    .id(("item", at as usize))
+                                    .flex_none()
+                                    .w(px(item_width - 4.))
+                                    .h(px(size.height))
+                                    .m(px(2.))
+                                    .px_1p5()
+                                    .rounded(px(8.))
+                                    .rounded_smoothing(1.)
+                                    .when(selected, |this| this.bg(accent))
+// An instant hover on the files: a fade felt heavy here.
+.when(!selected, |this| this.hover_style(move |style| style.bg(hover)))
+                                    
+                                    .when(entry.hidden, |this| this.opacity(0.6))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            this.clicked(at, event, window, cx)
+                                        },
+                                    ))
+                                    .flex()
+                                    .when(size.beside, |this| this.items_center().gap_2())
+                                    .when(!size.beside, |this| {
+                                        this.flex_col().items_center().gap_1().pt_1p5()
+                                    })
+                                    .child(
+                                        // From Medium icons up, pictures show themselves.
+                                        match (preview && !folder && is_picture(&entry.name))
+                                            .then(|| this.path.join(&entry.name))
+                                        {
+                                            Some(path) => img(path)
+                                                .flex_none()
+                                                .size(px(size.icon))
+                                                .rounded(px(6.))
+                                                .object_fit(ObjectFit::Contain)
+                                                .into_any_element(),
+                                            None if folder => svg()
+                                                .data(icons::FOLDER)
+                                                .flex_none()
+                                                .size(px(size.icon))
+                                                .text_color(icon)
+                                                .into_any_element(),
+                                            None => file_icon(
+                                                &entry.name,
+                                                size.icon,
+                                                page,
+                                                selected.then_some(on_accent),
+                                            ),
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_color(label)
+                                            .when(size.beside, |this| this.truncate())
+                                            .when(!size.beside, |this| {
+                                                this.w_full()
+                                                    .text_center()
+                                                    .text_size(px(12.))
+                                                    .line_clamp(2)
+                                            })
+                                            .child(name),
+                                    )
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .smooth_scroll()
+        .size_full()
+        .px_1()
+        .py_1()
+    }
+
+    /// The scroll bar: hidden until the pointer is over the items, then it fades in. It stays
+    /// while the pointer is on the bar itself, and while its thumb is dragged.
+    fn scroll_bar(&self, below_header: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        div()
+            .absolute()
+            .top(px(if below_header { 32. } else { 4. }))
+            .bottom(px(if self.side_max > 0.5 { 14. } else { 4. }))
+            .right(px(2.))
+            .opacity(if self.over_items { 1. } else { 0. })
+            .transitions(|transitions| {
+                transitions.opacity(Duration::from_millis(220).with_easing(ease_in_out))
+            })
+            .child(
+                scrollbar("files-bar", &handle)
+                    .colors(theme.scroll_thumb, theme.scroll_thumb_active),
+            )
+    }
+
+    /// The sideways scroll bar, along the bottom: fades in like the other one, and its thumb
+    /// can be dragged.
+    fn side_bar(&self, needs: f32, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let track = (width - 16.).max(1.);
+        let thumb = (track * width / needs.max(1.)).clamp(24., track);
+        let at = (track - thumb) * self.side_offset / self.side_max.max(1.);
+        let held = self.side_drag.is_some();
+        div()
+            .absolute()
+            .left(px(4.))
+            .right(px(12.))
+            .bottom(px(3.))
+            .h(px(8.))
+            .opacity(if self.over_items || held { 1. } else { 0. })
+            .transitions(|transitions| {
+                transitions.opacity(Duration::from_millis(220).with_easing(ease_in_out))
+            })
+            .child(
+                div()
+                    .id("side-thumb")
+                    .absolute()
+                    .top_0()
+                    .left(px(at))
+                    .w(px(thumb))
+                    .h_full()
+                    .rounded_full()
+                    .bg(if held {
+                        theme.scroll_thumb_active
+                    } else {
+                        theme.scroll_thumb
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.side_drag = Some((f32::from(event.position.x), this.side_offset));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
+    /// Watches the pointer over the items, whatever is on top of them: Ctrl + wheel changes
+    /// their size (taken before the list scrolls), and being over them shows the scroll bar.
+    fn pointer_watcher(&self, sideways: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let area = self.files_area.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                area.set((
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ));
+                let watched = this.clone();
+                let sideways_watch = this.clone();
+                // Shift + wheel, or a sideways swipe, moves the files sideways. The plain
+                // wheel stays with the list, up and down.
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                    if !sideways
+                        || phase != DispatchPhase::Capture
+                        || event.modifiers.control
+                        || !bounds.contains(&event.position)
+                    {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(px(20.));
+                    let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                    let by = if event.modifiers.shift {
+                        if dx != 0. { dx } else { dy }
+                    } else if dx.abs() > dy.abs() {
+                        dx
+                    } else {
+                        return;
+                    };
+                    sideways_watch
+                        .update(cx, |this, cx| {
+                            this.side_offset = (this.side_offset - by).clamp(0., this.side_max);
+                            cx.notify();
+                        })
+                        .ok();
+                    cx.stop_propagation();
+                });
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let inside = bounds.contains(&event.position);
+                    watched
+                        .update(cx, |this, cx| {
+                            // A thumb being dragged keeps the bar, even outside.
+                            let over = inside || (this.over_items && event.pressed_button.is_some());
+                            if this.over_items != over {
+                                this.over_items = over;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                });
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.modifiers.control
+                        && bounds.contains(&event.position)
+                    {
+                        let up = event.delta.pixel_delta(px(20.)).y > px(0.);
+                        this.update(cx, |this, cx| {
+                            this.zoom_items(if up { 1 } else { -1 }, cx)
+                        })
+                        .ok();
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let hidden = self.order.len() - self.rows.len();
+        let mut text = match self.rows.len() {
+            1 => "1 item".to_string(),
+            n => format!("{n} items"),
+        };
+        if hidden > 0 {
+            text.push_str(&format!(" ({hidden} hidden)"));
+        }
+        if !self.selected.is_empty() {
+            text.push_str(&format!("  ·  {} selected", self.selected.len()));
+            if let Some(size) = self.selected_size().filter(|size| *size > 0) {
+                text.push_str(&format!(" ({})", format::size(size)));
+            }
+        }
+        let zoom = self.settings.zoom;
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(26.))
+            .px_3()
+            .border_t_1()
+            .border_color(theme.separator)
+            .text_size(px(12.))
+            .text_color(theme.secondary_label)
+            .child(text)
+            .when(
+                matches!(self.load, Load::Listing) && !self.rows.is_empty(),
+                |this| this.child(Spinner::new("still-listing").size(ButtonSize::Mini)),
+            )
+            .child(div().flex_1())
+            .when_some(self.message.clone(), |this, message| {
+                this.child(div().text_color(theme.red).child(message))
+            })
+            .when((zoom - 1.).abs() > 0.01, |this| {
+                this.child(format!("{:.0}%", zoom * 100.))
+            })
+            .child(self.view.label())
+    }
+}
+
+/// A sort chip being dragged: its place, and what it says.
+#[derive(Clone)]
+struct ChipDrag(usize, &'static str);
+
+impl Render for ChipDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(px(12.))
+            .bg(theme.accent)
+            .text_color(theme.on_accent)
+            .text_size(px(12.))
+            .child(self.1)
+    }
+}
+
+impl Focusable for Explorer {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Explorer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        waykit::theme_window(window, cx);
+        self.update_preview_video(cx);
+        self.step_zoom(window);
+        let preview_shown = self.preview_shown();
+        let sideways = self.settings.fit == Fit::ScrollSideways;
+
+        // How many items fit across a line of an Icons view, beside the sidebar and preview.
+        let beside = f32::from(window.viewport_size().width)
+            - self.settings.sidebar_width
+            - EDGE
+            - 18.
+            - if preview_shown {
+                self.preview_width() + EDGE
+            } else {
+                0.
+            };
+        let item = cell(self.view).width;
+        self.per_line = ((beside / item).floor() as usize).max(1);
+        // Squeezed, the items share out the whole width; otherwise they keep theirs.
+        self.cell_width = if sideways {
+            item
+        } else {
+            (beside / self.per_line as f32).min(item * 1.6).max(item.min(beside))
+        };
+        // The width the files need before they scroll sideways.
+        let needs = if self.view.is_details() {
+            MIN_NAME + self.settings.columns.iter().sum::<f32>() + 40.
+        } else {
+            item + 12.
+        };
+
+        // How far the files can go sideways, from the area's width last drawn.
+        let (.., area_width, _) = self.files_area.get();
+        self.side_max = if sideways {
+            (needs - area_width).max(0.)
+        } else {
+            0.
+        };
+        self.side_offset = self.side_offset.clamp(0., self.side_max);
+        let side_offset = self.side_offset;
+        let side_bar = (self.side_max > 0.5).then(|| self.side_bar(needs, area_width, cx));
+
+        let items = match self.empty(cx) {
+            Some(empty) => empty.into_any_element(),
+            None if self.view.is_details() => self.details(cx).into_any_element(),
+            None => self.icons(cx).into_any_element(),
+        };
+        let dragging =
+            self.resizing.is_some() || self.panning.is_some() || self.side_drag.is_some();
+        let details = self.view.is_details() && !self.rows.is_empty();
+        let header = details.then(|| self.header(cx));
+        let preview = preview_shown.then(|| {
+            div()
+                .flex()
+                .h_full()
+                .child(self.preview_edge(cx))
+                .child(self.preview_panel(cx))
+        });
+        let theme = cx.theme();
+        let (window_color, content, label) = (theme.window, theme.content, theme.label);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(window_color)
+            .text_color(label)
+            .text_size(px(13.))
+            // The system's fonts: SF Pro, with Noto Sans Arabic for Arabic.
+            .font(fonts::ui())
+            .when(self.resizing.is_some(), |this| this.cursor_col_resize())
+            .when(self.panning.is_some(), |this| this.cursor_grabbing())
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.back(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.forward(window, cx)),
+            )
+            .when(dragging, |this| {
+                this.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if let Some((from, start)) = this.side_drag {
+                        let (.., width, _) = this.files_area.get();
+                        let track = (width - 16.).max(1.);
+                        let moved = f32::from(event.position.x) - from;
+                        this.side_offset = (start + moved * (this.side_max + width) / track)
+                            .clamp(0., this.side_max);
+                        cx.notify();
+                    } else if let Some((from, (x, y))) = this.panning {
+                        let moved = (
+                            f32::from(event.position.x) - from.0,
+                            f32::from(event.position.y) - from.1,
+                        );
+                        this.preview_offset = this.clamp_offset((x + moved.0, y + moved.1));
+                        cx.notify();
+                    } else {
+                        this.on_resize_move(event, cx);
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.resizing.take().is_some() {
+                            this.settings.save();
+                        }
+                        this.panning = None;
+                        this.side_drag = None;
+                        cx.notify();
+                    }),
+                )
+            })
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .min_h_0()
+                    .child(self.sidebar(cx))
+                    .child(self.sidebar_edge(cx))
+                    .child(
+                        div()
+                            .id("files")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .bg(content)
+                            .relative()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .when(sideways, |this| {
+                                        this.min_w(px(needs))
+                                            .relative()
+                                            .left(px(-side_offset))
+                                    })
+                                    .children(header)
+                                    .child(
+                                        div()
+                                            .id("items")
+                                            .track_focus(&self.focus)
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .child(items),
+                                    ),
+                            )
+                            .child(self.scroll_bar(details, cx))
+                            .children(side_bar)
+                            .child(self.pointer_watcher(sideways, cx)),
+                    )
+                    .children(preview),
+            )
+            .child(self.status_bar(cx))
+    }
+}
+
+/// Whether a file is a picture the image loader can show, by its extension.
+fn is_picture(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_lowercase();
+    ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "ico"]
+        .iter()
+        .any(|extension| {
+            name.strip_suffix(extension)
+                .is_some_and(|stem| stem.ends_with('.'))
+        })
+}
+
+/// `color` with no opacity: where a fade to or from it starts, so only the opacity changes on
+/// the way and it never passes through black, as a fade from "no color" would.
+fn clear(mut color: waykit::Rgba) -> waykit::Rgba {
+    color.alpha = 0.;
+    color
+}
+
+/// A file being dragged out of an archive: taken out of it when the drag leaves the window.
+#[derive(Clone)]
+struct ArchiveDrag {
+    archive: PathBuf,
+    name: String,
+    label: SharedString,
+}
+
+impl Render for ArchiveDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(px(10.))
+            .bg(theme.accent)
+            .text_color(theme.on_accent)
+            .text_size(px(12.))
+            .child(self.label.clone())
+    }
+}
+
+/// The start of a text file, up to 64 KB, or `None` if it looks binary (it has NUL bytes).
+fn read_text_start(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut start = Vec::with_capacity(64 * 1024);
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut start)
+        .ok()?;
+    if start.contains(&0) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&start).into_owned())
+}

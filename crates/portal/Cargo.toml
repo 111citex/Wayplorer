@@ -3,6 +3,7 @@ name = "wayplorer-portal"
 description = "The file picker, as an xdg-desktop-portal backend"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

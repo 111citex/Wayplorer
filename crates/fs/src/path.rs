@@ -122,13 +122,16 @@ mod tests {
     use super::*;
 
     fn resolve(text: &str) -> PathBuf {
-        resolve_typed_path(text, Path::new("/home/me/Projects"), Path::new("/home/me"), |name| {
-            match name {
+        resolve_typed_path(
+            text,
+            Path::new("/home/me/Projects"),
+            Path::new("/home/me"),
+            |name| match name {
                 "HOME" => Some("/home/me".into()),
                 "XDG_DOWNLOAD_DIR" => Some("/home/me/Downloads".into()),
                 _ => None,
-            }
-        })
+            },
+        )
     }
 
     #[test]
@@ -136,14 +139,27 @@ mod tests {
         assert_eq!(resolve("/usr/lib"), Path::new("/usr/lib"));
         assert_eq!(resolve("~"), Path::new("/home/me"));
         assert_eq!(resolve("~/Music"), Path::new("/home/me/Music"));
-        assert_eq!(resolve("waykit/src"), Path::new("/home/me/Projects/waykit/src"));
+        assert_eq!(
+            resolve("waykit/src"),
+            Path::new("/home/me/Projects/waykit/src")
+        );
         assert_eq!(resolve(".."), Path::new("/home/me"));
         assert_eq!(resolve("../../../../.."), Path::new("/"));
         assert_eq!(resolve("/usr/./lib/../share"), Path::new("/usr/share"));
         assert_eq!(resolve("$HOME/Videos"), Path::new("/home/me/Videos"));
-        assert_eq!(resolve("${XDG_DOWNLOAD_DIR}"), Path::new("/home/me/Downloads"));
-        assert_eq!(resolve("/tmp/$NOPE"), Path::new("/tmp/$NOPE"), "unknown ones stay");
-        assert_eq!(resolve("file:///home/me/My%20Files"), Path::new("/home/me/My Files"));
+        assert_eq!(
+            resolve("${XDG_DOWNLOAD_DIR}"),
+            Path::new("/home/me/Downloads")
+        );
+        assert_eq!(
+            resolve("/tmp/$NOPE"),
+            Path::new("/tmp/$NOPE"),
+            "unknown ones stay"
+        );
+        assert_eq!(
+            resolve("file:///home/me/My%20Files"),
+            Path::new("/home/me/My Files")
+        );
         assert_eq!(resolve("  /etc  "), Path::new("/etc"));
         assert_eq!(resolve(""), Path::new("/home/me/Projects"));
     }
