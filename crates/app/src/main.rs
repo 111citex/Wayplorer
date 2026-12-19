@@ -229,7 +229,11 @@ fn open_picker(pick: portal::Pick, cx: &mut App) {
             app_id: Some("wayplorer-picker".into()),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| explorer::Explorer::new_picker(pick, window, cx)),
+        move |window, cx| {
+            // Over the asking app's window, as its dialog, where the compositor can.
+            window.set_foreign_parent(&pick.parent);
+            cx.new(|cx| explorer::Explorer::new_picker(pick, window, cx))
+        },
     )
     .ok();
 }

@@ -47,6 +47,9 @@ pub struct Pick {
     pub filters: Vec<Filter>,
     pub current_filter: Option<usize>,
     pub folder: Option<PathBuf>,
+    /// The asking app's window, as the portal names it (`wayland:…`), for the picker to sit
+    /// over as its dialog.
+    pub parent: String,
     reply: Option<oneshot::Sender<Answer>>,
 }
 
@@ -148,6 +151,7 @@ fn read_options(kind: PickKind, title: &str, options: &HashMap<String, OwnedValu
             filters,
             current_filter,
             folder,
+            parent: String::new(),
             reply: Some(reply),
         },
         answer,
@@ -157,8 +161,15 @@ fn read_options(kind: PickKind, title: &str, options: &HashMap<String, OwnedValu
 struct Chooser(mpsc::Sender<Pick>);
 
 impl Chooser {
-    async fn ask(&self, kind: PickKind, title: &str, options: HashMap<String, OwnedValue>) -> Answer {
-        let (pick, answer) = read_options(kind, title, &options);
+    async fn ask(
+        &self,
+        kind: PickKind,
+        title: &str,
+        parent: &str,
+        options: HashMap<String, OwnedValue>,
+    ) -> Answer {
+        let (mut pick, answer) = read_options(kind, title, &options);
+        pick.parent = parent.to_string();
         if self.0.send(pick).is_err() {
             return (2, HashMap::new());
         }
@@ -172,7 +183,7 @@ impl Chooser {
         &self,
         _handle: ObjectPath<'_>,
         _app_id: &str,
-        _parent_window: &str,
+        parent_window: &str,
         title: &str,
         options: HashMap<String, OwnedValue>,
     ) -> Answer {
@@ -186,25 +197,25 @@ impl Chooser {
             multiple: flag("multiple"),
             folders: flag("directory"),
         };
-        self.ask(kind, title, options).await
+        self.ask(kind, title, parent_window, options).await
     }
 
     async fn save_file(
         &self,
         _handle: ObjectPath<'_>,
         _app_id: &str,
-        _parent_window: &str,
+        parent_window: &str,
         title: &str,
         options: HashMap<String, OwnedValue>,
     ) -> Answer {
-        self.ask(PickKind::Save { name: String::new() }, title, options).await
+        self.ask(PickKind::Save { name: String::new() }, title, parent_window, options).await
     }
 
     async fn save_files(
         &self,
         _handle: ObjectPath<'_>,
         _app_id: &str,
-        _parent_window: &str,
+        parent_window: &str,
         title: &str,
         options: HashMap<String, OwnedValue>,
     ) -> Answer {
@@ -219,7 +230,7 @@ impl Chooser {
                     .to_string()
             })
             .collect();
-        self.ask(PickKind::SaveFiles { names }, title, options).await
+        self.ask(PickKind::SaveFiles { names }, title, parent_window, options).await
     }
 }
 
