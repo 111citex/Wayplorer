@@ -173,7 +173,7 @@ impl Explorer {
         let item = |label: &'static str, run: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
             let this = this.clone();
             let run: std::rc::Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> = run.into();
-            MenuItem::new(label, move |window, cx| {
+            super::menu::with_icon(label, MenuItem::new(label, move |window, cx| {
                 let run = run.clone();
                 this.update(cx, |this, cx| {
                     this.menu = None;
@@ -181,7 +181,7 @@ impl Explorer {
                     cx.notify();
                 })
                 .ok();
-            })
+            }))
         };
         let mut items = Vec::new();
         if volume.mounted.is_none() {

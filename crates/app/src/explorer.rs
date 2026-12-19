@@ -1310,6 +1310,7 @@ impl Explorer {
                         && !keys.alt
                         && !keys.platform
                         && !typed.chars().any(char::is_control)
+                        && !typed.chars().all(char::is_whitespace)
                 }) else {
                     return;
                 };
@@ -1334,12 +1335,16 @@ impl Explorer {
                     .cursor
                     .and_then(|at| self.row_of(at))
                     .map_or(0, |row| if from_next { row + 1 } else { row });
-                let found = (0..count).map(|step| self.rows[(start + step) % count.max(1)]).find(|&at| {
-                    self.entries[at as usize]
-                        .name
-                        .to_string_lossy()
-                        .to_lowercase()
-                        .starts_with(&prefix)
+                let name_of = |at: u32| self.entries[at as usize].name.to_string_lossy().to_lowercase();
+                let order = (0..count).map(|step| self.rows[(start + step) % count.max(1)]);
+                // The first name starting with all that's typed; failing that, the one whose
+                // start matches the most of it.
+                let found = order.clone().find(|&at| name_of(at).starts_with(&prefix)).or_else(|| {
+                    let matching = |at: u32| {
+                        name_of(at).chars().zip(prefix.chars()).take_while(|(a, b)| a == b).count()
+                    };
+                    let best = order.clone().map(matching).max().filter(|most| *most > 0)?;
+                    order.clone().find(|&at| matching(at) == best)
                 });
                 if let Some(at) = found {
                     self.select_only(at);

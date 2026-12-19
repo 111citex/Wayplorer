@@ -250,14 +250,14 @@ impl Explorer {
         let this = cx.entity().downgrade();
         let item = |label: &str, action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let this = this.clone();
-            MenuItem::new(label.to_string(), move |window, cx| {
+            with_icon(label, MenuItem::new(label.to_string(), move |window, cx| {
                 this.update(cx, |this, cx| {
                     this.menu = None;
                     action(this, window, cx);
                     cx.notify();
                 })
                 .ok();
-            })
+            }))
         };
         let mut items: Vec<MenuItem> = Vec::new();
         match &target {
@@ -267,7 +267,7 @@ impl Explorer {
                 let place_item = |label: &str, run: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
                     let this = this.clone();
                     let run: std::rc::Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)> = run.into();
-                    MenuItem::new(label.to_string(), move |window, cx| {
+                    with_icon(label, MenuItem::new(label.to_string(), move |window, cx| {
                         let run = run.clone();
                         this.update(cx, |this, cx| {
                             this.menu = None;
@@ -275,7 +275,7 @@ impl Explorer {
                             cx.notify();
                         })
                         .ok();
-                    })
+                    }))
                 };
                 items.push(place_item("Open", Box::new(move |this, window, cx| this.go(open.clone(), window, cx))));
                 items.push(place_item("Open in New Tab", Box::new(move |this, window, cx| this.new_tab(tab.clone(), true, window, cx))));
@@ -307,14 +307,14 @@ impl Explorer {
                 let picking = self.picker.is_some();
                 let result_item = |label: &'static str, run: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
                     let this = this.clone();
-                    MenuItem::new(label, move |window, cx| {
+                    with_icon(label, MenuItem::new(label, move |window, cx| {
                         this.update(cx, |this, cx| {
                             this.menu = None;
                             run(this, at, window, cx);
                             cx.notify();
                         })
                         .ok();
-                    })
+                    }))
                 };
                 if picking {
                     // In a picker: picked, as the app asked; or opened, or shown in Wayplorer.
@@ -367,7 +367,7 @@ impl Explorer {
                             this.make_file(Some(template), window, cx);
                         })
                         .ok();
-                    }));
+                    }).icon(icons::MENU_NEW_FILE));
                 }
                 if self.clipboard_files(cx).is_some() {
                     items.push(item("Paste", |this, _, cx| {
@@ -443,7 +443,8 @@ impl Explorer {
                     {
                         let this = this.clone();
                         let path = path.clone();
-                        items.push(MenuItem::new(format!("Open with {}", app.name), move |_, cx| {
+                        let icon = app.icon.as_deref().and_then(wayplorer_mime::icon_path);
+                        let item = MenuItem::new(format!("Open with {}", app.name), move |_, cx| {
                             let failed = app.launch(std::slice::from_ref(&path)).err();
                             this.update(cx, |this, cx| {
                                 this.menu = None;
@@ -453,7 +454,11 @@ impl Explorer {
                                 cx.notify();
                             })
                             .ok();
-                        }));
+                        });
+                        items.push(match icon {
+                            Some(icon) => item.icon_image(icon),
+                            None => item.icon(icons::MENU_APPS),
+                        });
                     }
                 }
                 if single.is_some_and(|entry| !entry.is_folder()) {
@@ -545,6 +550,8 @@ impl Explorer {
                     Menu::new("context-menu")
                         .placement(MenuPlacement::Below)
                         .align(MenuAlign::Start)
+                        // At most two thirds of the window tall, the rest scrolling.
+                        .max_height(self.viewport_height * 0.65 - 12.)
                         .items(items)
                         .on_dismiss(close),
                 ),
@@ -573,5 +580,48 @@ mod stem_tests {
         assert_eq!(name_stem(".bashrc", false), 7);
         assert_eq!(name_stem(".config.toml", false), 7);
         assert_eq!(name_stem("v1.2 release", true), 12);
+    }
+}
+
+/// The icon for a menu item, by what it says.
+pub(super) fn menu_icon(label: &str) -> Option<&'static [u8]> {
+    Some(match label {
+        "Open" | "Open with Its App" => icons::MENU_OPEN,
+        "Mount and Open" => icons::MENU_MOUNT,
+        "Select" => icons::MENU_SELECT,
+        "Show in Wayplorer" | "Show in Folder" => icons::MENU_SHOW,
+        "Open With…" => icons::MENU_APPS,
+        "Open in New Tab" => icons::MENU_TAB,
+        "Open Terminal Here" => icons::MENU_TERMINAL,
+        "Compress…" => icons::MENU_COMPRESS,
+        "Extract…" => icons::MENU_EXTRACT,
+        "Cut" => icons::MENU_CUT,
+        "Copy" => icons::MENU_COPY,
+        "Paste" | "Paste into Folder" => icons::MENU_PASTE,
+        "Duplicate" => icons::MENU_DUPLICATE,
+        "Copy Path" => icons::MENU_PATH,
+        "Rename" => icons::MENU_RENAME,
+        "Properties" => icons::MENU_INFO,
+        "Pin to Sidebar" | "Unpin from Sidebar" => icons::MENU_PIN,
+        "Move to Trash" | "Empty Trash…" => icons::PLACE_TRASH,
+        "Delete for Good…" => icons::MENU_DELETE,
+        "Put Back" => icons::MENU_PUT_BACK,
+        "New Folder" => icons::MENU_NEW_FOLDER,
+        "New Text File" => icons::MENU_NEW_FILE,
+        "Refresh" => icons::MENU_REFRESH,
+        "Undo" => icons::MENU_UNDO,
+        "Show Hidden Files" => icons::MENU_EYE,
+        "Hide Hidden Files" | "Hide" => icons::MENU_HIDE,
+        "Eject" => icons::EJECT,
+        "Format…" => icons::MENU_FORMAT,
+        _ => return None,
+    })
+}
+
+/// `item` with the icon for what it says, if there is one.
+pub(super) fn with_icon(label: &str, item: MenuItem) -> MenuItem {
+    match menu_icon(label) {
+        Some(icon) => item.icon(icon),
+        None => item,
     }
 }
