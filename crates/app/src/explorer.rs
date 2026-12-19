@@ -3605,9 +3605,8 @@ fn hover_bar(group: &'static str, handle: &ScrollHandle, cx: &Context<Explorer>)
 #[derive(Clone)]
 struct ChipDrag(usize, &'static str);
 
-/// What a drag shows: its label in a chip just by the pointer. The engine draws a drag's view
-/// from where the item was grabbed, so the view is padded by that much, and the chip lands at
-/// the pointer wherever the item was taken hold of.
+/// What a drag shows: its label in a chip held at the pointer, which is where the engine
+/// draws a drag's view, wherever the item was taken hold of.
 struct DragChip {
     label: SharedString,
     grabbed_at: waykit::Point<waykit::Pixels>,
@@ -3647,10 +3646,9 @@ impl Render for DragChip {
                     .max_w(px(360.))
                     .child(self.label.clone()),
             );
-        div()
-            .pl(self.grabbed_at.x)
-            .pt(self.grabbed_at.y)
-            .child(div().relative().size_0().child(chip))
+        // The engine holds a drag's view at the pointer.
+        let _ = self.grabbed_at;
+        div().child(div().relative().size_0().child(chip))
     }
 }
 
