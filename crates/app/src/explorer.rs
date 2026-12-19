@@ -1414,6 +1414,8 @@ impl Explorer {
                     .child(
                         div()
                             .id(("crumb", index))
+                            // Each piece takes drops, and opens when held over with a drag.
+                            .map(|element| self.drop_target(element, path.clone(), true, true, cx))
                             .px_1p5()
                             .rounded(px(6.))
                             .cursor_pointer()
