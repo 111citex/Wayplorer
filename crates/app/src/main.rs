@@ -1,6 +1,7 @@
 //! Wayplorer: a file explorer and file picker for Wayland.
 
 mod archive;
+mod dbus;
 mod explorer;
 mod file_icon;
 mod fonts;
@@ -9,31 +10,120 @@ mod history;
 mod icons;
 mod settings;
 
-use std::path::PathBuf;
-use waykit::{App, Bounds, Theme, WindowBounds, WindowOptions, application, prelude::*, px, size};
+use dbus::Request;
+use std::{path::PathBuf, sync::mpsc, time::Duration};
+use waykit::{
+    App, Bounds, QuitMode, Theme, WindowBounds, WindowOptions, application, prelude::*, px, size,
+};
 
 fn main() {
-    // A folder given on the command line, else the home folder.
-    let start = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .and_then(|path| std::path::absolute(path).ok())
-        .or_else(std::env::home_dir)
-        .unwrap_or_else(|| PathBuf::from("/"));
-    application().run(move |cx: &mut App| {
-        // The Black theme, and the system's SF Pro for every text, menus included.
-        Theme::black().apply(cx);
-        cx.text_system()
-            .set_default_family(Some(fonts::TEXT.into()));
-        let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("wayplorer".into()),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| explorer::Explorer::new(start, window, cx)),
-        )
-        .expect("the window could not be opened");
-    });
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Started by D-Bus for "Show in folder": no window until it's asked for one.
+    let service = arguments.iter().any(|argument| argument == "--service");
+    let make_default = arguments.iter().any(|argument| argument == "--make-default");
+    arguments.retain(|argument| !argument.starts_with("--"));
+    if make_default {
+        let executable = std::env::current_exe().expect("where this program is");
+        match dbus::make_default(&executable) {
+            Ok(()) => println!("Wayplorer is now the default file manager."),
+            Err(error) => eprintln!("Couldn't make Wayplorer the default: {error}"),
+        }
+        return;
+    }
+
+    // Folders open; files open their folder with them selected. Nothing: the home folder.
+    let paths: Vec<PathBuf> = arguments.iter().map(|argument| dbus::path_of(argument)).collect();
+    let (folders, items): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|path| path.is_dir() || !path.exists());
+    let mut first: Vec<Request> = Vec::new();
+    if !folders.is_empty() {
+        first.push(Request::Folders(folders));
+    }
+    if !items.is_empty() {
+        first.push(Request::Items(items));
+    }
+    if first.is_empty() && !service {
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        first.push(Request::Folders(vec![home]));
+    }
+
+    let (requests, asked) = mpsc::channel();
+    let Ok(bus) = dbus::start(requests) else {
+        // Another Wayplorer is running: it opens these instead, at once.
+        for request in &first {
+            if let Err(error) = dbus::forward(request) {
+                eprintln!("wayplorer: couldn't reach the running Wayplorer: {error}");
+            }
+        }
+        return;
+    };
+
+    application()
+        .with_quit_mode(if service {
+            QuitMode::Explicit
+        } else {
+            QuitMode::LastWindowClosed
+        })
+        .run(move |cx: &mut App| {
+            // The Black theme, and the system's SF Pro for every text, menus included.
+            Theme::black().apply(cx);
+            cx.text_system()
+                .set_default_family(Some(fonts::TEXT.into()));
+            for request in first {
+                handle(request, cx);
+            }
+            // Requests from D-Bus: "Show in folder", and other `wayplorer` runs.
+            cx.spawn(async move |cx| {
+                let _bus = bus;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let waiting: Vec<Request> = asked.try_iter().collect();
+                    if !waiting.is_empty() {
+                        cx.update(|cx| {
+                            for request in waiting {
+                                handle(request, cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .detach();
+        });
+}
+
+/// Opens a window for each folder asked for, or each item's folder with the item selected.
+fn handle(request: Request, cx: &mut App) {
+    match request {
+        Request::Folders(folders) => {
+            for folder in folders {
+                open_window(folder, None, cx);
+            }
+        }
+        Request::Items(items) => {
+            for item in items {
+                let folder = item
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                open_window(folder, item.file_name().map(ToOwned::to_owned), cx);
+            }
+        }
+    }
+}
+
+fn open_window(folder: PathBuf, select: Option<std::ffi::OsString>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("wayplorer".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            cx.new(|cx| explorer::Explorer::new_selecting(folder, select, window, cx))
+        },
+    )
+    .ok();
 }

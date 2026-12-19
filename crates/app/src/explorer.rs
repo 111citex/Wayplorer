@@ -262,6 +262,18 @@ pub struct Explorer {
 }
 
 impl Explorer {
+    /// A window showing `path`, with the entry called `select` selected once it's listed.
+    pub fn new_selecting(
+        path: PathBuf,
+        select: Option<std::ffi::OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(path, window, cx);
+        this.reselect = select;
+        this
+    }
+
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Small));
         let address_events = cx.subscribe_in(&address, window, Self::on_address_event);
@@ -1533,6 +1545,20 @@ impl Explorer {
                     cx.notify();
                 },
             ))
+            .child(
+                Button::new("make-default", "Make Wayplorer the default file manager")
+                    .size(ButtonSize::Small)
+                    .full_width(true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let made = std::env::current_exe()
+                            .and_then(|executable| crate::dbus::make_default(&executable));
+                        this.message = Some(match made {
+                            Ok(()) => "Wayplorer opens folders and “Show in folder” now".into(),
+                            Err(error) => format!("Couldn't make it the default: {error}").into(),
+                        });
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .text_size(px(11.))

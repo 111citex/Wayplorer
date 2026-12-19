@@ -12,6 +12,8 @@ waykit = { workspace = true, default-features = false, features = ["video", "glo
 wayplorer-fs.workspace = true
 wayplorer-thumbs.workspace = true
 jiff = "0.2"
+# The session bus: one instance, and org.freedesktop.FileManager1.
+zbus = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 # Looking inside ZIP files for the preview, and taking files out of them.
