@@ -1,6 +1,7 @@
 //! Wayplorer: a file explorer and file picker for Wayland.
 
 mod archive;
+mod convert;
 mod dbus;
 mod explorer;
 mod file_icon;
@@ -8,6 +9,7 @@ mod fonts;
 mod format;
 mod history;
 mod icons;
+mod media;
 mod portal;
 mod properties;
 mod settings;
@@ -30,6 +32,8 @@ fn main() {
     if arguments.iter().any(|argument| argument == "--portal") {
         return run_portal();
     }
+    // --properties PATH: a Properties window, as other apps' "Show properties" opens.
+    let properties = arguments.iter().any(|argument| argument == "--properties");
     arguments.retain(|argument| !argument.starts_with("--"));
     if make_default {
         let executable = std::env::current_exe().expect("where this program is");
@@ -45,6 +49,12 @@ fn main() {
     let (folders, items): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|path| path.is_dir() || !path.exists());
     let mut first: Vec<Request> = Vec::new();
+    if properties {
+        first.push(Request::Properties(
+            arguments.iter().map(|argument| dbus::path_of(argument)).collect(),
+        ));
+        arguments.clear();
+    }
     if !folders.is_empty() {
         first.push(Request::Folders(folders));
     }

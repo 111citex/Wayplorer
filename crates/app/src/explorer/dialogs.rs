@@ -33,6 +33,11 @@ pub(super) enum Dialog {
         /// Asked once already: now whether to erase everything.
         sure: bool,
     },
+    Convert {
+        path: PathBuf,
+        targets: Vec<crate::convert::Target>,
+        chosen: usize,
+    },
     OpenWith {
         path: PathBuf,
         /// The apps for its type, the default first; every app.
@@ -326,6 +331,45 @@ impl Explorer {
             self.message = Some(format!("Couldn't open it with {}: {error}", app.name).into());
         }
         cx.notify();
+    }
+
+    /// Asks what the selected file is to be converted to.
+    pub(super) fn ask_convert(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_paths().pop() else { return };
+        let targets = crate::convert::targets(&display_name(&path));
+        if !targets.is_empty() {
+            self.dialog = Some(Dialog::Convert { path, targets, chosen: 0 });
+            cx.notify();
+        }
+    }
+
+    /// Converts as the dialog says, off the window's thread, selecting what's made.
+    fn convert_now(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Convert { path, targets, chosen }) = self.dialog.take() else { return };
+        let Some(target) = targets.get(chosen).copied() else { return };
+        self.message = Some(format!("Converting {} to {}…", display_name(&path), target.label).into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let converting = path.clone();
+            let done = cx
+                .background_executor()
+                .spawn(async move { crate::convert::convert(&converting, target.extension, None) })
+                .await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(made) => {
+                        this.message = Some(format!("Made {}", display_name(&made)).into());
+                        this.push_undo(Undo::Made(vec![made.clone()]));
+                        this.relist(cx);
+                        this.keep_selected = made.file_name().map(ToOwned::to_owned).into_iter().collect();
+                    }
+                    Err(error) => this.message = Some(format!("Couldn't convert it: {error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Asks before emptying the Trash.
@@ -645,6 +689,44 @@ impl Explorer {
                             cx.notify();
                         }),
                     ))
+                    .button(cancel)
+            }
+            Dialog::Convert { path, targets, chosen } => {
+                let theme = cx.theme();
+                let (control, hover, accent, on_accent) =
+                    (theme.control, theme.control_hover, theme.accent, theme.on_accent);
+                let chosen = *chosen;
+                let chips = div().flex().flex_wrap().gap_1p5().children(targets.iter().enumerate().map(|(at, target)| {
+                    let on = at == chosen;
+                    div()
+                        .id(("convert-to", at))
+                        .flex()
+                        .items_center()
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(px(14.))
+                        .rounded_smoothing(1.)
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .when(on, |this| this.bg(accent).text_color(on_accent))
+                        .when(!on, |this| this.bg(control).hover_style(move |style| style.bg(hover)))
+                        .child(target.label)
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if let Some(Dialog::Convert { chosen, .. }) = &mut this.dialog {
+                                *chosen = at;
+                            }
+                            // A double click converts at once.
+                            if event.click_count() >= 2 {
+                                this.convert_now(cx);
+                            }
+                            cx.notify();
+                        }))
+                }));
+                Alert::new("convert", format!("Convert “{}”", display_name(path)))
+                    .width(340.)
+                    .message("To a new file beside it; the original stays as it is.")
+                    .content(chips)
+                    .button(AlertButton::new("Convert", AlertRole::Main, act(|this, _, cx| this.convert_now(cx))))
                     .button(cancel)
             }
             Dialog::OpenWith { path, fitting, every, show_every, chosen, always } => {

@@ -214,4 +214,5 @@ outline!(MENU_PUT_BACK, r#"<path d="M9.5 6.5 6 10l3.5 3.5"/><path d="M6 10h8.5a4
 outline!(MENU_DELETE, r#"<path d="M4.5 6.5h15M9.5 6.5V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v1.5M6.5 6.5l.8 12.1a2 2 0 0 0 2 1.9h5.4a2 2 0 0 0 2-1.9l.8-12.1M10 11l4 4M14 11l-4 4"/>"#);
 outline!(MENU_TAB, r#"<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M3.5 9.5h17M9.5 5.5v4"/>"#);
 outline!(MENU_FORMAT, r#"<rect x="3.5" y="12" width="17" height="7" rx="2"/><path d="M7 15.5h.01M6 12l2-6.5h8l2 6.5"/>"#);
+outline!(MENU_CONVERT, r#"<path d="M4.5 9h13l-3.5-3.5M19.5 15h-13l3.5 3.5"/>"#);
 outline!(MENU_MOUNT, r#"<rect x="3.5" y="13" width="17" height="6.5" rx="2"/><path d="M7 16.3h.01M12 3.5v7M9 7.5l3 3 3-3"/>"#);

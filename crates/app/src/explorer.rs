@@ -213,6 +213,9 @@ pub struct Explorer {
     items_area: Rc<Shared<(f32, f32, f32, f32)>>,
     /// A box being dragged out to select.
     band: Option<band::Band>,
+    /// Pictures' and videos' sizes, frame rates and codecs, for the status bar, by path:
+    /// `None` while being read, or when there's nothing to say.
+    media_info: std::collections::HashMap<PathBuf, Option<String>>,
     /// The video being scrubbed over in the grid, and which of its pictures shows; each video's
     /// pictures (empty while they're made); where each video's item is, across.
     scrub: Option<(u32, usize)>,
@@ -377,6 +380,7 @@ impl Explorer {
             files_area: Rc::default(),
             items_area: Rc::default(),
             band: None,
+            media_info: Default::default(),
             scrub: None,
             scrub_frames: Default::default(),
             scrub_bounds: Rc::default(),
@@ -2228,6 +2232,31 @@ impl Explorer {
         selected.next().is_none().then(|| &self.entries[at as usize])
     }
 
+    /// Reads the selected picture's or video's size (and a video's frame rate and codec) for
+    /// the status bar, once, off the window's thread.
+    fn read_media_info(&mut self, cx: &mut Context<Self>) {
+        let Some((path, entry)) = self.previewing() else { return };
+        let kind = FileKind::of(&entry.name);
+        if entry.is_folder() || !matches!(kind, FileKind::Image | FileKind::Video) || self.media_info.contains_key(&path) {
+            return;
+        }
+        self.media_info.insert(path.clone(), None);
+        let video = kind == FileKind::Video;
+        cx.spawn(async move |this, cx| {
+            let reading = path.clone();
+            let info = cx
+                .background_executor()
+                .spawn(async move { crate::media::describe(&reading, video) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.media_info.insert(path, info);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Makes a player for the selected video, keeps it while it stays selected, and lets go of
     /// it (stopping it) when something else is.
     fn update_preview_video(&mut self, cx: &mut Context<Self>) {
@@ -3320,9 +3349,12 @@ impl Explorer {
                                 } else {
                                     (label_color, secondary_color)
                                 };
-                                let name = SharedString::from(
-                                    entry.name.to_string_lossy().into_owned(),
-                                );
+                                // Under the icon, a long name breaks before its extension.
+                                let name = SharedString::from(if size.beside {
+                                    entry.name.to_string_lossy().into_owned()
+                                } else {
+                                    crate::media::wrappable(&entry.name.to_string_lossy(), folder)
+                                });
                                 div()
                                     .id(("item", at as usize))
                                     .flex_none()
@@ -3589,6 +3621,10 @@ impl Explorer {
                 text.push_str(&format!(" ({})", format::size(size)));
             }
         }
+        // The selected picture's or video's size: 3440 × 1440, 1080p60 · AV1.
+        let media = self
+            .previewing()
+            .and_then(|(path, _)| self.media_info.get(&path).cloned().flatten());
         let zoom = self.settings.zoom;
         let running = self.running_view(cx);
         let indexing = self.indexing_status();
@@ -3610,6 +3646,7 @@ impl Explorer {
             .child(div().flex_1())
             .children(running)
             .children(indexing)
+            .children(media)
             .when((zoom - 1.).abs() > 0.01, |this| {
                 this.child(format!("{:.0}%", zoom * 100.))
             })
@@ -3694,6 +3731,7 @@ impl Render for Explorer {
             self.start_rename(at, window, cx);
         }
         self.update_preview_video(cx);
+        self.read_media_info(cx);
         self.step_zoom(window);
         self.time_message(cx);
         self.viewport_height = f32::from(window.viewport_size().height);

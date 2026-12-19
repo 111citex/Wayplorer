@@ -32,7 +32,8 @@ pub enum Of {
 pub fn open(of: Of, zoom: f32, cx: &mut App) {
     // 539 by 601 screen pixels at 150%, as it looks best.
     let bounds = Bounds::centered(None, size(px(359. * zoom), px(401. * zoom)), cx);
-    cx.open_window(
+    let timing = std::env::var_os("WAYPLORER_TIMING").is_some().then(std::time::Instant::now);
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             app_id: Some("wayplorer-properties".into()),
@@ -42,8 +43,15 @@ pub fn open(of: Of, zoom: f32, cx: &mut App) {
             window.set_zoom(zoom, cx);
             cx.new(|cx| Properties::new(of, window, cx))
         },
-    )
-    .ok();
+    );
+    if let (Some(started), Ok(window)) = (timing, opened) {
+        eprintln!("properties: window opened in {:?}", started.elapsed());
+        window
+            .update(cx, move |_, window, _| {
+                window.on_next_frame(move |_, _| eprintln!("properties: first frame at {:?}", started.elapsed()));
+            })
+            .ok();
+    }
 }
 
 /// What the window shows, gathered off the window's thread: reading a file's details, the

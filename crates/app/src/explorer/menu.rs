@@ -464,6 +464,11 @@ impl Explorer {
                 if single.is_some_and(|entry| !entry.is_folder()) {
                     items.push(item("Open With…", |this, _, cx| this.ask_open_with(cx)));
                 }
+                if single.is_some_and(|entry| {
+                    !entry.is_folder() && !crate::convert::targets(&entry.name.to_string_lossy()).is_empty()
+                }) {
+                    items.push(item("Convert to…", |this, _, cx| this.ask_convert(cx)));
+                }
                 if single.is_some_and(|entry| !entry.is_folder() && crate::archive::can_list(&entry.name)) {
                     items.push(item("Extract…", |this, _, cx| this.ask_extract(cx)));
                 }
@@ -594,6 +599,7 @@ pub(super) fn menu_icon(label: &str) -> Option<&'static [u8]> {
         "Open in New Tab" => icons::MENU_TAB,
         "Open Terminal Here" => icons::MENU_TERMINAL,
         "Compress…" => icons::MENU_COMPRESS,
+        "Convert to…" => icons::MENU_CONVERT,
         "Extract…" => icons::MENU_EXTRACT,
         "Cut" => icons::MENU_CUT,
         "Copy" => icons::MENU_COPY,
