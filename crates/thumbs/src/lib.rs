@@ -281,8 +281,6 @@ mod external {
     }
 
     struct Known {
-        /// Extensions (lowercase) to MIME types.
-        mime: HashMap<String, String>,
         /// MIME types to the thumbnailer for them.
         by_mime: HashMap<String, std::sync::Arc<Thumbnailer>>,
     }
@@ -302,23 +300,9 @@ mod external {
     fn known() -> &'static Known {
         static KNOWN: OnceLock<Known> = OnceLock::new();
         KNOWN.get_or_init(|| {
-            let mut mime = HashMap::new();
             let mut by_mime = HashMap::new();
             // Later folders matter less, so earlier ones win.
             for dir in data_dirs().iter().rev() {
-                if let Ok(globs) = std::fs::read_to_string(dir.join("mime/globs2")) {
-                    for line in globs.lines().filter(|line| !line.starts_with('#')) {
-                        let mut parts = line.splitn(3, ':');
-                        let (_, kind, pattern) = (parts.next(), parts.next(), parts.next());
-                        if let (Some(kind), Some(pattern)) = (kind, pattern)
-                            && let Some(extension) = pattern.strip_prefix("*.")
-                            && !extension.contains(['*', '?', '['])
-                        {
-                            mime.entry(extension.to_lowercase())
-                                .or_insert_with(|| kind.to_string());
-                        }
-                    }
-                }
                 let Ok(entries) = std::fs::read_dir(dir.join("thumbnailers")) else {
                     continue;
                 };
@@ -343,7 +327,7 @@ mod external {
                     }
                 }
             }
-            Known { mime, by_mime }
+            Known { by_mime }
         })
     }
 
@@ -358,10 +342,8 @@ mod external {
 
     /// The thumbnailer for a file of this name, if one is installed.
     pub fn for_name(name: &std::ffi::OsStr) -> Option<std::sync::Arc<Thumbnailer>> {
-        let name = name.to_string_lossy().to_lowercase();
-        let (_, extension) = name.rsplit_once('.')?;
-        let known = known();
-        known.by_mime.get(known.mime.get(extension)?).cloned()
+        let kind = wayplorer_mime::mime_of(&name.to_string_lossy())?;
+        known().by_mime.get(kind).cloned()
     }
 }
 

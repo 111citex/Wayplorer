@@ -8,6 +8,7 @@ mod fonts;
 mod format;
 mod history;
 mod icons;
+mod portal;
 mod settings;
 
 use dbus::Request;
@@ -21,6 +22,10 @@ fn main() {
     // Started by D-Bus for "Show in folder": no window until it's asked for one.
     let service = arguments.iter().any(|argument| argument == "--service");
     let make_default = arguments.iter().any(|argument| argument == "--make-default");
+    // Started by D-Bus as the portal's file picker.
+    if arguments.iter().any(|argument| argument == "--portal") {
+        return run_portal();
+    }
     arguments.retain(|argument| !argument.starts_with("--"));
     if make_default {
         let executable = std::env::current_exe().expect("where this program is");
@@ -124,6 +129,51 @@ fn open_window(folder: PathBuf, select: Option<std::ffi::OsString>, cx: &mut App
         move |window, cx| {
             cx.new(|cx| explorer::Explorer::new_selecting(folder, select, window, cx))
         },
+    )
+    .ok();
+}
+
+/// The file picker for the portal: no window until an app asks, then one per request.
+fn run_portal() {
+    let (bus, asked) = match portal::start() {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!("wayplorer: couldn't become the file picker: {error}");
+            return;
+        }
+    };
+    application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            Theme::black().apply(cx);
+            cx.text_system()
+                .set_default_family(Some(fonts::TEXT.into()));
+            cx.spawn(async move |cx| {
+                let _bus = bus;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    let waiting: Vec<portal::Pick> = asked.try_iter().collect();
+                    for pick in waiting {
+                        cx.update(|cx| open_picker(pick, cx));
+                    }
+                }
+            })
+            .detach();
+        });
+}
+
+fn open_picker(pick: portal::Pick, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(980.), px(640.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Its own app id, so window rules can float it as a dialog.
+            app_id: Some("wayplorer-picker".into()),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| explorer::Explorer::new_picker(pick, window, cx)),
     )
     .ok();
 }

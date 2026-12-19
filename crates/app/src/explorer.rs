@@ -41,10 +41,12 @@ use wayplorer_fs::{
 mod dnd;
 mod menu;
 mod operations;
+mod picker;
 mod tabs;
 
 use menu::MenuTarget;
 use operations::{Asking, Running, Undo};
+use picker::PickerState;
 
 /// How tall a row of the Details view is.
 const ROW: f32 = 26.;
@@ -247,6 +249,8 @@ pub struct Explorer {
     watch: Option<FolderWatch>,
     _watching: Task<()>,
     path_listed: Option<PathBuf>,
+    /// Set when this window is a file picker for an app.
+    picker: Option<PickerState>,
     /// A folder hovered by a drag, and since when: it opens after a moment.
     spring: Option<(PathBuf, Instant)>,
     /// Names to select again once a folder listed again is in.
@@ -346,6 +350,7 @@ impl Explorer {
             path_listed: None,
             keep_selected: Vec::new(),
             spring: None,
+            picker: None,
             thumbs: Default::default(),
             thumb_queue: Default::default(),
             thumbs_making: 0,
@@ -395,7 +400,9 @@ impl Explorer {
 
     /// Lists `path` without touching history, in the view and sort it keeps.
     fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title(&format!("{} — Wayplorer", display_name(&path)));
+        if self.picker.is_none() {
+            window.set_window_title(&format!("{} — Wayplorer", display_name(&path)));
+        }
         self.relist_path(path, cx);
     }
 
@@ -566,14 +573,18 @@ impl Explorer {
     }
 
     fn refresh_rows(&mut self) {
-        let entries = &self.entries;
         let show_hidden = self.settings.show_hidden;
-        self.rows = self
+        let rows: Vec<u32> = self
             .order
             .iter()
             .copied()
-            .filter(|&at| show_hidden || !entries[at as usize].hidden)
+            .filter(|&at| {
+                let entry = &self.entries[at as usize];
+                (show_hidden || !entry.hidden) && !self.picker_hides(entry)
+            })
             .collect();
+        self.rows = rows;
+        let entries = &self.entries;
         if let Some(name) = &self.reselect
             && let Some(at) = self
                 .rows
@@ -743,6 +754,9 @@ impl Explorer {
 
     /// Opens a folder in this window, or a file in its default app.
     fn open(&mut self, at: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker_opens(at, window, cx) {
+            return;
+        }
         let entry = &self.entries[at as usize];
         let path = self.path.join(&entry.name);
         if entry.is_folder() {
@@ -960,6 +974,9 @@ impl Explorer {
             "escape" if self.renaming.is_some() => return self.cancel_rename(window, cx),
             "escape" if self.menu.is_some() => return self.close_menu(cx),
             "escape" if self.editing_address => return self.stop_editing_address(window, cx),
+            "escape" if self.picker.is_some() && self.panel.is_none() => {
+                return self.cancel_pick(window);
+            }
             "t" if keys.control && !keys.shift => {
                 let path = self.path.clone();
                 return self.new_tab(path, true, window, cx);
@@ -1545,6 +1562,20 @@ impl Explorer {
                     cx.notify();
                 },
             ))
+            .child(
+                Button::new("make-picker", "Use Wayplorer as the file picker")
+                    .size(ButtonSize::Small)
+                    .full_width(true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let made = std::env::current_exe()
+                            .and_then(|executable| crate::portal::make_default(&executable));
+                        this.message = Some(match made {
+                            Ok(()) => "Apps that ask the portal for files get Wayplorer now".into(),
+                            Err(error) => format!("Couldn't set the file picker: {error}").into(),
+                        });
+                        cx.notify();
+                    })),
+            )
             .child(
                 Button::new("make-default", "Make Wayplorer the default file manager")
                     .size(ButtonSize::Small)
@@ -3135,6 +3166,7 @@ impl Render for Explorer {
                     )
                     .children(preview),
             )
+            .children(self.picker_bar(cx))
             .child(self.status_bar(cx))
             .children(self.menu_view(cx))
             .children(self.asking_view(cx))
