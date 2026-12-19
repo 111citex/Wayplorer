@@ -162,6 +162,67 @@ impl Explorer {
         cx.notify();
     }
 
+    /// Takes everything out of the selected archive into a folder beside it, off the window's
+    /// thread.
+    pub(super) fn extract_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_paths().pop() else { return };
+        self.message = Some(format!("Extracting {}…", display_name(&path)).into());
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move { crate::archive::extract_all(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(folder) => {
+                        this.message = None;
+                        this.push_undo(Undo::Made(vec![folder.clone()]));
+                        this.relist(cx);
+                        this.keep_selected = folder.file_name().map(ToOwned::to_owned).into_iter().collect();
+                    }
+                    Err(error) => this.message = Some(format!("Couldn't extract it: {error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts the selection into a new ZIP beside it, off the window's thread.
+    pub(super) fn compress_selected(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        let Some(first) = paths.first() else { return };
+        let base = if paths.len() == 1 {
+            format!("{}.zip", display_name(first))
+        } else {
+            "Archive.zip".to_string()
+        };
+        let to = self.path.join(wayplorer_fs::free_name(&self.path, std::ffi::OsStr::new(&base)));
+        self.message = Some(format!("Compressing into {}…", display_name(&to)).into());
+        cx.spawn(async move |this, cx| {
+            let target = to.clone();
+            let done = cx
+                .background_executor()
+                .spawn(async move { crate::archive::compress(&paths, &target) })
+                .await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(()) => {
+                        this.message = None;
+                        this.push_undo(Undo::Made(vec![to.clone()]));
+                        this.relist(cx);
+                        this.keep_selected = to.file_name().map(ToOwned::to_owned).into_iter().collect();
+                    }
+                    Err(error) => this.message = Some(format!("Couldn't compress it: {error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn set_pinned(&mut self, folder: PathBuf, pinned: bool, cx: &mut Context<Self>) {
         self.settings.pinned.retain(|kept| *kept != folder);
         if pinned {
@@ -250,6 +311,33 @@ impl Explorer {
                         this.open(at, window, cx);
                     }
                 }));
+                // Open with the other apps for this kind of file, the default being Open.
+                if let Some(entry) = single.filter(|entry| !entry.is_folder()) {
+                    let path = self.path.join(&entry.name);
+                    for app in wayplorer_mime::apps_for(&entry.name.to_string_lossy())
+                        .into_iter()
+                        .skip(1)
+                        .take(4)
+                    {
+                        let this = this.clone();
+                        let path = path.clone();
+                        items.push(MenuItem::new(format!("Open with {}", app.name), move |_, cx| {
+                            let failed = app.launch(std::slice::from_ref(&path)).err();
+                            this.update(cx, |this, cx| {
+                                this.menu = None;
+                                if let Some(error) = failed {
+                                    this.message = Some(format!("Couldn't open it: {error}").into());
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        }));
+                    }
+                }
+                if single.is_some_and(|entry| !entry.is_folder() && crate::archive::can_list(&entry.name)) {
+                    items.push(item("Extract Here", |this, _, cx| this.extract_selected(cx)));
+                }
+                items.push(item("Compress to ZIP", |this, _, cx| this.compress_selected(cx)));
                 if single_folder {
                     items.push(item("Open in New Tab", |this, window, cx| {
                         if let Some(path) = this.selected_paths().pop() {

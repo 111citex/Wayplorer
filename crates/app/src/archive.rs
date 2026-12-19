@@ -247,6 +247,98 @@ pub fn extract(path: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// Takes everything out of the archive at `path` into a new folder beside it, named after
+/// it ("photos" for "photos.zip", or "photos 2" if that's taken). Says where it went. Entries
+/// can't land outside that folder.
+pub fn extract_all(path: &Path) -> io::Result<PathBuf> {
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz", ".tzst", ".tbz2", ".tbz"]
+        .iter()
+        .find_map(|suffix| {
+            name.to_lowercase()
+                .ends_with(suffix)
+                .then(|| name[..name.len() - suffix.len()].to_string())
+        })
+        .unwrap_or_else(|| match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+            _ => format!("{name} contents"),
+        });
+    let folder = parent.join(wayplorer_fs::free_name(parent, std::ffi::OsStr::new(&stem)));
+    std::fs::create_dir_all(&folder)?;
+    let done = match format(path)? {
+        Format::Zip => zip::ZipArchive::new(File::open(path)?)
+            .and_then(|mut archive| archive.extract(&folder))
+            .map_err(io::Error::other),
+        Format::SevenZ => sevenz_rust2::decompress_file(path, &folder).map_err(io::Error::other),
+        Format::Tar(compression) => tar::Archive::new(tar_reader(path, compression)?).unpack(&folder),
+        Format::Rar => {
+            let mut target = folder.as_os_str().to_owned();
+            target.push("/");
+            let status = Command::new("unrar")
+                .args(["x", "-o-", "-p-", "-inul", "--"])
+                .arg(path)
+                .arg(target)
+                .stdin(Stdio::null())
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("unrar couldn't take it all out"))
+            }
+        }
+    };
+    if let Err(error) = done {
+        std::fs::remove_dir_all(&folder).ok();
+        return Err(error);
+    }
+    Ok(folder)
+}
+
+/// Puts `paths` (folders with all that's in them) into a new ZIP file called `to`.
+pub fn compress(paths: &[PathBuf], to: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    let temporary = to.with_extension("zip.part");
+    let result = (|| {
+        let mut writer = zip::ZipWriter::new(File::create(&temporary)?);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        fn add(
+            writer: &mut zip::ZipWriter<File>,
+            path: &Path,
+            inside: &str,
+            options: zip::write::SimpleFileOptions,
+        ) -> io::Result<()> {
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir() {
+                writer.add_directory(format!("{inside}/"), options).map_err(io::Error::other)?;
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    add(writer, &entry.path(), &format!("{inside}/{name}"), options)?;
+                }
+            } else if meta.is_file() {
+                writer.start_file(inside, options).map_err(io::Error::other)?;
+                io::copy(&mut File::open(path)?, writer)?;
+            }
+            Ok(())
+        }
+        for path in paths {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            add(&mut writer, path, &name, options)?;
+        }
+        writer.finish().map_err(io::Error::other)?.flush()
+    })();
+    match result {
+        Ok(()) => std::fs::rename(&temporary, to),
+        Err(error) => {
+            std::fs::remove_file(&temporary).ok();
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +424,20 @@ mod tests {
         assert_eq!(note.size, 5);
         let out = extract(&path, &note.name).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"seven");
+    }
+
+    #[test]
+    fn compressing_and_extracting_round_trip() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("album");
+        std::fs::create_dir_all(source.join("inner")).unwrap();
+        std::fs::write(source.join("inner/a.txt"), b"aaa").unwrap();
+        let zip = folder.path().join("album.zip");
+        compress(&[source.clone()], &zip).unwrap();
+        // "album" is taken, so it goes into "album 2".
+        let out = extract_all(&zip).unwrap();
+        assert_eq!(out, folder.path().join("album 2"));
+        assert_eq!(std::fs::read(out.join("album/inner/a.txt")).unwrap(), b"aaa");
     }
 
     #[test]

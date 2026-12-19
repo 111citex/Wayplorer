@@ -86,6 +86,158 @@ pub fn mime_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// An app that can open files, from its `.desktop` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopApp {
+    /// Its desktop file's name, such as `org.gnome.Loupe.desktop`.
+    pub id: String,
+    pub name: String,
+    exec: String,
+}
+
+impl DesktopApp {
+    /// Starts it with `paths`, filling its `Exec` line's field codes.
+    pub fn launch(&self, paths: &[PathBuf]) -> std::io::Result<()> {
+        let mut words: Vec<String> = Vec::new();
+        let mut placed = false;
+        for word in self.exec.split_whitespace() {
+            match word {
+                "%f" | "%u" => {
+                    words.extend(paths.first().map(|path| path.to_string_lossy().into_owned()));
+                    placed = true;
+                }
+                "%F" | "%U" => {
+                    words.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+                    placed = true;
+                }
+                // Icons, names and the like aren't needed.
+                code if code.starts_with('%') => {}
+                word => words.push(word.trim_matches('"').to_string()),
+            }
+        }
+        if !placed {
+            words.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+        }
+        let (program, arguments) = words
+            .split_first()
+            .ok_or_else(|| std::io::Error::other("it has no command"))?;
+        let mut child = std::process::Command::new(program)
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        std::thread::spawn(move || {
+            child.wait().ok();
+        });
+        Ok(())
+    }
+}
+
+/// Every app installed, by the MIME types it opens.
+fn apps() -> &'static (Vec<DesktopApp>, HashMap<String, Vec<usize>>) {
+    static APPS: OnceLock<(Vec<DesktopApp>, HashMap<String, Vec<usize>>)> = OnceLock::new();
+    APPS.get_or_init(|| {
+        let mut apps: Vec<DesktopApp> = Vec::new();
+        let mut by_mime: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for dir in data_dirs() {
+            let Ok(entries) = std::fs::read_dir(dir.join("applications")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let id = entry.file_name().to_string_lossy().into_owned();
+                // The first folder with a desktop file of that name wins, as the spec says.
+                if !id.ends_with(".desktop") || !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+                let mut in_entry = false;
+                let (mut name, mut exec, mut types, mut hidden) = (None, None, None, false);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.starts_with('[') {
+                        in_entry = line == "[Desktop Entry]";
+                        continue;
+                    }
+                    if !in_entry {
+                        continue;
+                    }
+                    if let Some(value) = line.strip_prefix("Name=") {
+                        name.get_or_insert(value.to_string());
+                    } else if let Some(value) = line.strip_prefix("Exec=") {
+                        exec = Some(value.to_string());
+                    } else if let Some(value) = line.strip_prefix("MimeType=") {
+                        types = Some(value.to_string());
+                    } else if line == "NoDisplay=true" || line == "Hidden=true" {
+                        hidden = true;
+                    }
+                }
+                let (Some(name), Some(exec), Some(types)) = (name, exec, types) else {
+                    continue;
+                };
+                if hidden {
+                    continue;
+                }
+                let at = apps.len();
+                apps.push(DesktopApp { id, name, exec });
+                for kind in types.split(';').filter(|kind| !kind.is_empty()) {
+                    by_mime.entry(kind.to_string()).or_default().push(at);
+                }
+            }
+        }
+        (apps, by_mime)
+    })
+}
+
+/// The default app's id for `kind`, from `mimeapps.list`.
+fn default_for(kind: &str) -> Option<String> {
+    let mut files: Vec<PathBuf> = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .map(|config| config.join("mimeapps.list"))
+        .into_iter()
+        .collect();
+    files.extend(data_dirs().into_iter().map(|dir| dir.join("applications/mimeapps.list")));
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let mut in_defaults = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_defaults = line == "[Default Applications]";
+            } else if in_defaults
+                && let Some(apps) = line.strip_prefix(kind).and_then(|rest| rest.strip_prefix('='))
+                && let Some(first) = apps.split(';').find(|app| !app.is_empty())
+            {
+                return Some(first.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The apps that open a file called `name`, its default first.
+pub fn apps_for(name: &str) -> Vec<DesktopApp> {
+    let Some(kind) = mime_of(name) else {
+        return Vec::new();
+    };
+    let (all, by_mime) = apps();
+    let mut found: Vec<DesktopApp> = by_mime
+        .get(kind)
+        .into_iter()
+        .flatten()
+        .map(|&at| all[at].clone())
+        .collect();
+    if let Some(default) = default_for(kind)
+        && let Some(at) = found.iter().position(|app| app.id == default)
+    {
+        let app = found.remove(at);
+        found.insert(0, app);
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +259,15 @@ mod tests {
         assert!(mime_matches("image/png", "cat.png"));
         assert!(!mime_matches("image/*", "notes.txt"));
         assert_eq!(mime_of("noextension"), None);
+    }
+
+    #[test]
+    fn exec_lines_are_filled() {
+        let app = DesktopApp {
+            id: "echo.desktop".into(),
+            name: "Echo".into(),
+            exec: "true --open %F --icon %i".into(),
+        };
+        assert!(app.launch(&[PathBuf::from("/tmp/a b")]).is_ok());
     }
 }
