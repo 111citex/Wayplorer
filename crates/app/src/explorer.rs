@@ -40,6 +40,7 @@ use wayplorer_fs::{
 
 mod band;
 mod dialogs;
+mod disks;
 mod dnd;
 mod menu;
 mod operations;
@@ -297,6 +298,9 @@ pub struct Explorer {
     thumb_queue: std::collections::VecDeque<(PathBuf, wayplorer_thumbs::Size)>,
     thumbs_making: usize,
     _spaces: Task<()>,
+    /// Volumes UDisks2 knows of, read again every few seconds.
+    volumes: Vec<crate::udisks::Volume>,
+    _volumes: Task<()>,
     /// The video in the preview, while one is selected: its file, and its player and controls.
     preview_video: Option<(PathBuf, Entity<VideoControls>)>,
     _address_events: Subscription,
@@ -423,12 +427,15 @@ impl Explorer {
             thumb_queue: Default::default(),
             thumbs_making: 0,
             _spaces: Task::ready(()),
+            volumes: Vec::new(),
+            _volumes: Task::ready(()),
             preview_video: None,
             _address_events: address_events,
             _address_blur: address_blur,
         };
         this.load(path, window, cx);
         this.read_drives(cx);
+        this.watch_volumes(cx);
         this.start_indexing(cx);
         this
     }
@@ -1825,6 +1832,30 @@ impl Explorer {
                     cx.notify();
                 },
             ))
+            // Drives hidden from the sidebar, each to be shown again.
+            .when(!self.settings.hidden_drives.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(waykit::FontWeight::SEMIBOLD)
+                        .text_color(theme.secondary_label)
+                        .child("Hidden drives"),
+                )
+                .children(self.settings.hidden_drives.iter().map(|hidden| {
+                    let id = hidden.id.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().min_w_0().truncate().child(hidden.name.clone()))
+                        .child(
+                            Button::new(SharedString::from(format!("unhide-{id}")), "Show")
+                                .size(ButtonSize::Mini)
+                                .on_click(cx.listener(move |this, _, _, cx| this.unhide_volume(&id, cx))),
+                        )
+                }))
+            })
             .child(
                 Button::new("make-picker", "Use Wayplorer as the file picker")
                     .size(ButtonSize::Small)
@@ -1982,17 +2013,38 @@ impl Explorer {
                 item(("recent", at), path, here, false).child(label(icons::PLACE_RECENT, name.into()))
             }))
             .when(!self.drives.is_empty(), |this| this.child(heading("Drives")))
-            .children(self.drives.iter().enumerate().map(|(at, (drive, space))| {
+            .children(self.drives.iter().enumerate().filter(|(_, (drive, _))| !self.mounted_hidden(&drive.path)).map(|(at, (drive, space))| {
                 let icon = if drive.network {
                     icons::PLACE_NETWORK
                 } else {
                     icons::PLACE_DRIVE
                 };
+                // A removable drive can be ejected from here.
+                let eject = self.volume_at(&drive.path).filter(|volume| volume.removable).cloned();
                 item(("drive", at), drive.path.clone(), drive.path == self.path, false)
                     .gap(px(7.))
                     // Drives are cards, kept apart a little so two lit ones never touch.
                     .when(at > 0, |this| this.mt(px(6.)))
+                    .relative()
                     .child(label(icon, drive.name.clone().into()))
+                    .when_some(eject, |this, volume| {
+                        this.child(
+                            div()
+                                .id(("eject", at))
+                                .absolute()
+                                .top(px(5.))
+                                .right(px(5.))
+                                .p_1()
+                                .rounded_full()
+                                .bg(clear(hover))
+                                .hover_style(move |style| style.bg(hover))
+                                .child(svg().data(icons::EJECT).size(px(13.)).text_color(secondary))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.eject_volume(volume.clone(), window, cx);
+                                })),
+                        )
+                    })
                     .when_some(*space, |this, space| {
                         let used = 1. - space.free as f32 / space.total.max(1) as f32;
                         this.child(
@@ -2014,6 +2066,42 @@ impl Explorer {
                                 ),
                         )
                     })
+            }))
+            // Drives that aren't mounted: a click mounts and opens one.
+            .children(self.unmounted_volumes().into_iter().enumerate().map(|(at, volume)| {
+                let (mount, menu) = (volume.clone(), volume.clone());
+                div()
+                    .id(("volume", at))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .mt(px(6.))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(7.))
+                    .rounded_smoothing(1.)
+                    .bg(clear(hover))
+                    .hover_style(move |style| style.bg(hover))
+                    .transitions(|transitions| transitions.bg(HOVER.with_easing(ease_in_out)))
+                    .cursor_pointer()
+                    .child(label(icons::PLACE_DRIVE, volume.name.clone().into()))
+                    .child(
+                        div()
+                            .pl(px(24.))
+                            .text_size(px(11.))
+                            .text_color(secondary)
+                            .child(format!("Not mounted · {}", format::size(volume.size))),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.mount_volume(mount.clone(), window, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_menu(event.position, None, MenuTarget::Volume(menu.clone()), cx);
+                        }),
+                    )
             }))
     }
 

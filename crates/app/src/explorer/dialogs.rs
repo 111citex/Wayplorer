@@ -22,6 +22,17 @@ pub(super) enum Dialog {
         open_after: bool,
     },
     EmptyTrash,
+    Format {
+        volume: crate::udisks::Volume,
+        /// Which of `udisks::FORMATS`.
+        kind: usize,
+        label: Entity<TextArea>,
+        advanced: bool,
+        /// Overwrite every byte with zeros first.
+        zero: bool,
+        /// Asked once already: now whether to erase everything.
+        sure: bool,
+    },
     Compress {
         paths: Vec<PathBuf>,
         name: Entity<TextArea>,
@@ -244,6 +255,23 @@ impl Explorer {
         .detach();
     }
 
+    /// Asks how to format a removable drive: a name, a file system, and, folded away, erasing
+    /// every byte. Then asks again, as it erases everything.
+    pub(super) fn ask_format(&mut self, volume: crate::udisks::Volume, window: &mut Window, cx: &mut Context<Self>) {
+        if !volume.can_format() {
+            return;
+        }
+        let _ = window;
+        let label = cx.new(|cx| TextArea::single_line(cx).size(ButtonSize::Regular).placeholder("No name"));
+        let name = if volume.name.ends_with(" Volume") { "USB".to_string() } else { volume.name.clone() };
+        label.update(cx, |field, cx| {
+            field.set_text(&name, cx);
+            field.select_range(0, name.len(), cx);
+        });
+        self.dialog = Some(Dialog::Format { volume, kind: 0, label, advanced: false, zero: false, sure: false });
+        cx.notify();
+    }
+
     /// Asks before emptying the Trash.
     pub(super) fn ask_empty_trash(&mut self, cx: &mut Context<Self>) {
         self.dialog = Some(Dialog::EmptyTrash);
@@ -409,6 +437,158 @@ impl Explorer {
                     .content(content)
                     .button(AlertButton::new("Into a New Folder", AlertRole::Main, extract(false)))
                     .button(AlertButton::new("Here", AlertRole::Normal, extract(true)))
+                    .button(cancel)
+            }
+            Dialog::Format { volume, kind, label, advanced, zero, sure } if *sure => {
+                let _ = (kind, label, advanced, zero);
+                Alert::new("format-sure", format!("Erase everything on “{}”?", volume.name))
+                    .message("Formatting deletes every file on it, for good. This can't be undone.")
+                    .button(AlertButton::new(
+                        "Erase and Format",
+                        AlertRole::Destructive,
+                        act(|this, _, cx| {
+                            if let Some(Dialog::Format { volume, kind, label, zero, .. }) = this.dialog.take() {
+                                let name = label.read(cx).text(cx).trim().to_string();
+                                let kind = crate::udisks::FORMATS[kind.min(crate::udisks::FORMATS.len() - 1)].1;
+                                this.format_now(volume, kind, name, zero, cx);
+                            }
+                        }),
+                    ))
+                    .button(cancel)
+            }
+            Dialog::Format { volume, kind, label, advanced, zero, .. } => {
+                let theme = cx.theme();
+                let secondary = theme.secondary_label;
+                let (kind, advanced, zero) = (*kind, *advanced, *zero);
+                const INNER: f32 = 304.;
+                let heading = |text: &'static str| {
+                    div().text_size(px(11.)).font_weight(waykit::FontWeight::SEMIBOLD).text_color(secondary).child(text)
+                };
+                let this_for = this.clone();
+                let mut content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Name"))
+                    .child(label.clone())
+                    .child(heading("File system"))
+                    .child(
+                        SegmentedControl::new(
+                            "format-kind",
+                            crate::udisks::FORMATS.map(|(shown, _)| shown).to_vec(),
+                            kind,
+                        )
+                        .size(ButtonSize::Small)
+                        .segment_width(INNER / crate::udisks::FORMATS.len() as f32)
+                        .label("File system")
+                        .on_pick(move |at, _, cx| {
+                            this_for
+                                .update(cx, |this, cx| {
+                                    if let Some(Dialog::Format { kind, .. }) = &mut this.dialog {
+                                        *kind = at;
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(secondary)
+                            .child(match kind {
+                                0 => "Works on Windows, macOS, Linux, cameras and TVs. Files of any size.",
+                                1 => "Works almost everywhere, older devices too. No file over 4 GB; names up to 11 letters.",
+                                2 => "Windows' own. macOS reads it but can't write to it.",
+                                _ => "Linux's own, with permissions. Windows and macOS can't read it.",
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("format-advanced")
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .pt_1()
+                            .text_size(px(12.))
+                            .text_color(secondary)
+                            .cursor_pointer()
+                            .child(
+                                svg()
+                                    .data(if advanced { icons::CHEVRON_DOWN } else { icons::FORWARD })
+                                    .size(px(10.))
+                                    .text_color(secondary),
+                            )
+                            .child("Advanced")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(Dialog::Format { advanced, .. }) = &mut this.dialog {
+                                    *advanced = !*advanced;
+                                }
+                                cx.notify();
+                            })),
+                    );
+                if advanced {
+                    let this_for = this.clone();
+                    content = content.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child("Overwrite with zeros")
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(secondary)
+                                            .child("Slow: what was there can't be brought back by any tool."),
+                                    ),
+                            )
+                            .child(Toggle::new("format-zero", zero).size(ButtonSize::Mini).on_change(move |on, _, cx| {
+                                this_for
+                                    .update(cx, |this, cx| {
+                                        if let Some(Dialog::Format { zero, .. }) = &mut this.dialog {
+                                            *zero = on;
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                            })),
+                    );
+                }
+                // At most three quarters of the window, what's past that scrolling.
+                let content = div()
+                    .relative()
+                    .group("format-bar")
+                    .child(
+                        div()
+                            .id("format-scroll")
+                            .max_h(px((self.viewport_height * 0.75 - 170.).max(160.)))
+                            .overflow_y_scroll()
+                            .smooth_scroll()
+                            .track_scroll(&self.popover_scroll)
+                            .child(content),
+                    )
+                    .child(super::hover_bar("format-bar", &self.popover_scroll, cx));
+                Alert::new("format", format!("Format “{}”", volume.name))
+                    .width(340.)
+                    .message(format!("{} · {}", format::size(volume.size), if volume.fs_type.is_empty() { "empty" } else { &volume.fs_type }))
+                    .content(content)
+                    .focus_first(label.read(cx).focus_handle(cx))
+                    .button(AlertButton::new(
+                        "Format…",
+                        AlertRole::Main,
+                        act(|this, _, cx| {
+                            if let Some(Dialog::Format { sure, .. }) = &mut this.dialog {
+                                *sure = true;
+                            }
+                            cx.notify();
+                        }),
+                    ))
                     .button(cancel)
             }
             Dialog::Compress { paths, name, password, pack, squeeze, advanced } => {

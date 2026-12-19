@@ -118,6 +118,11 @@ outline!(
     PLACE_RECENT,
     r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#
 );
+// Eject: a triangle over a bar.
+outline!(
+    EJECT,
+    r#"<path d="M12 5.5 18.5 13h-13z"/><path d="M5.5 17.5h13"/>"#
+);
 // A bin, for the Trash.
 outline!(
     PLACE_TRASH,

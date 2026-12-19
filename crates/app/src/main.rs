@@ -11,6 +11,7 @@ mod icons;
 mod portal;
 mod properties;
 mod settings;
+mod udisks;
 
 use dbus::Request;
 use std::{path::PathBuf, sync::mpsc, time::Duration};

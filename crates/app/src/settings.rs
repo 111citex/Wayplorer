@@ -201,6 +201,15 @@ impl SortSetting {
     }
 }
 
+/// A drive hidden from the sidebar: what it's remembered by, and its name, to show in
+/// settings for bringing it back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HiddenDrive {
+    pub id: String,
+    pub name: String,
+}
+
 /// A folder's own view and sort.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -256,6 +265,8 @@ pub struct Settings {
     pub deep_search: bool,
     /// Lines found inside files wrap, up to three, instead of being cut short.
     pub wrap_results: bool,
+    /// Drives from UDisks2 hidden from the sidebar.
+    pub hidden_drives: Vec<HiddenDrive>,
     /// Keeps an index of all the user's files, for searching them all.
     pub indexing: bool,
     /// The terminal "Open Terminal Here" runs, if not the system's.
@@ -284,6 +295,7 @@ impl Default for Settings {
             thumbs_in_details: false,
             deep_search: true,
             wrap_results: false,
+            hidden_drives: Vec::new(),
             indexing: false,
             terminal: None,
             default_view: FolderView::default(),

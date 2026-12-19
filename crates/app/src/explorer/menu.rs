@@ -14,6 +14,8 @@ pub(super) enum MenuTarget {
     Place(PathBuf, bool),
     /// A search result, by its place in the results.
     Result(usize),
+    /// A drive from UDisks2 that isn't mounted.
+    Volume(crate::udisks::Volume),
 }
 
 impl Explorer {
@@ -268,6 +270,13 @@ impl Explorer {
                 items.push(place_item("Properties", Box::new(move |this, _, cx| {
                     crate::properties::open(of.clone(), this.settings.zoom, cx)
                 })));
+                // A removable drive mounted here: ejecting, formatting, hiding.
+                if let Some(volume) = self.volume_at(path).filter(|volume| volume.removable) {
+                    items.extend(self.volume_items(volume, &this));
+                }
+            }
+            MenuTarget::Volume(volume) => {
+                items.extend(self.volume_items(volume, &this));
             }
             MenuTarget::Result(at) => {
                 let at = *at;
