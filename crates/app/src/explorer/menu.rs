@@ -73,14 +73,17 @@ impl Explorer {
         if paths.is_empty() {
             return;
         }
-        let failed: Vec<String> = paths
-            .iter()
-            .filter_map(|path| {
-                move_to_trash(path).err().map(|error| {
-                    format!("{}: {error}", display_name(path))
-                })
-            })
-            .collect();
+        let mut trashed = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for path in &paths {
+            match move_to_trash(path) {
+                Ok(in_trash) => trashed.push((path.clone(), in_trash)),
+                Err(error) => failed.push(format!("{}: {error}", display_name(path))),
+            }
+        }
+        if !trashed.is_empty() {
+            self.push_undo(Undo::Trashed(trashed));
+        }
         self.refresh(window, cx);
         if let Some(first) = failed.first() {
             self.message = Some(
@@ -98,6 +101,7 @@ impl Explorer {
     pub(super) fn make_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match new_folder(&self.path) {
             Ok(name) => {
+                self.push_undo(Undo::Made(vec![self.path.join(&name)]));
                 self.refresh(window, cx);
                 self.reselect = Some(name.clone());
                 self.pending_rename = Some(name);
@@ -136,6 +140,11 @@ impl Explorer {
         let to = std::ffi::OsString::from(to.trim());
         match rename(&self.path, &from, &to) {
             Ok(()) if from != to => {
+                self.push_undo(Undo::Renamed {
+                    folder: self.path.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                });
                 self.refresh(window, cx);
                 self.reselect = Some(to);
             }
@@ -206,6 +215,15 @@ impl Explorer {
             }
             MenuTarget::Files if self.selected.is_empty() => {
                 items.push(item("New Folder", |this, window, cx| this.make_folder(window, cx)));
+                if self.clipboard_files(cx).is_some() {
+                    items.push(item("Paste", |this, _, cx| {
+                        let here = this.path.clone();
+                        this.paste_into(here, cx)
+                    }));
+                }
+                if !self.undo.is_empty() {
+                    items.push(item("Undo", |this, _, cx| this.undo_last(cx)));
+                }
                 items.push(item("Open Terminal Here", |this, _, cx| {
                     this.terminal_here(this.path.clone(), cx)
                 }));
@@ -247,6 +265,16 @@ impl Explorer {
                         .unwrap_or_else(|| this.path.clone());
                     this.terminal_here(folder, cx)
                 }));
+                items.push(item("Cut", |this, _, cx| this.copy_selection(true, cx)));
+                items.push(item("Copy", |this, _, cx| this.copy_selection(false, cx)));
+                if single_folder && self.clipboard_files(cx).is_some() {
+                    items.push(item("Paste into Folder", |this, _, cx| {
+                        if let Some(folder) = this.selected_paths().pop() {
+                            this.paste_into(folder, cx);
+                        }
+                    }));
+                }
+                items.push(item("Duplicate", |this, _, cx| this.duplicate_selection(cx)));
                 items.push(item("Copy Path", |this, _, cx| {
                     let paths = this.selected_paths();
                     this.copy_paths(paths, cx)

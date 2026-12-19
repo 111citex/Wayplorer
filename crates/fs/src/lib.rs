@@ -5,12 +5,16 @@
 
 mod actions;
 mod listing;
+mod ops;
 mod open;
 mod path;
 mod places;
 mod sort;
 
-pub use actions::{free_name, move_to_trash, new_folder, open_terminal, rename};
+pub use actions::{
+    free_name, move_to_trash, new_folder, open_terminal, rename, restore_from_trash,
+};
+pub use ops::{OnConflict, OpKind, Outcome, Progress, conflicts, is_partial_copy, run, start};
 pub use listing::{Entry, Kind, ListEvent, Listing, Meta, RealFs, Source, list};
 pub use open::open_with_default_app;
 pub use places::{Drive, Place, Space, drives, space, user_folders};

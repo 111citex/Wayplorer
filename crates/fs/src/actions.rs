@@ -165,6 +165,61 @@ pub fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
     Ok(to)
 }
 
+/// Puts something back from the Trash where its `.trashinfo` says it came from, refusing to
+/// replace what's there now. Says where it went.
+pub fn restore_from_trash(trashed: &Path) -> io::Result<PathBuf> {
+    let files = trashed.parent().ok_or_else(|| io::Error::other("not in a Trash"))?;
+    let trash = files.parent().ok_or_else(|| io::Error::other("not in a Trash"))?;
+    let mut info_name = trashed.file_name().unwrap_or_default().to_owned();
+    info_name.push(".trashinfo");
+    let info_file = trash.join("info").join(info_name);
+    let text = std::fs::read_to_string(&info_file)?;
+    let encoded = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Path="))
+        .ok_or_else(|| io::Error::other("its trash info says nothing of where it came from"))?;
+    let mut original = PathBuf::from(OsString::from(
+        <OsString as std::os::unix::ffi::OsStringExt>::from_vec(percent_decode(encoded)),
+    ));
+    // Paths of a drive's own Trash are relative to the drive's top.
+    if original.is_relative() {
+        original = trash.parent().unwrap_or(Path::new("/")).join(original);
+    }
+    if original.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "something with its name is back where it was",
+        ));
+    }
+    if let Some(folder) = original.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::rename(trashed, &original)?;
+    std::fs::remove_file(info_file).ok();
+    Ok(original)
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let Some(byte) = bytes
+                .get(at + 1..at + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
 fn free_name_numbered(name: &OsStr, n: u32) -> OsString {
     let mut numbered = name.to_owned();
     numbered.push(format!(" {n}"));
@@ -261,6 +316,10 @@ mod tests {
         std::fs::write(&file, b"again").unwrap();
         let second = move_to_trash(&file).unwrap();
         assert_ne!(second, trashed);
+        // And they come back, the first where it was.
+        assert_eq!(restore_from_trash(&trashed).unwrap(), file);
+        assert_eq!(std::fs::read(&file).unwrap(), b"gone");
+        assert!(restore_from_trash(&second).is_err(), "it won't replace what's back");
     }
 
     #[test]

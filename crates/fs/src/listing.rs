@@ -259,6 +259,10 @@ fn run(path: &Path, source: &dyn Source, send: &mpsc::Sender<ListEvent>, stop: &
         }
         // An entry that vanished or can't be read is left out, not the whole folder.
         let Ok((name, kind)) = name else { continue };
+        // A copy still being written isn't shown until it's renamed into place.
+        if crate::ops::is_partial_copy(&name) {
+            continue;
+        }
         let bytes = name.as_bytes();
         batch.push(Entry {
             hidden: bytes.first() == Some(&b'.') || hidden.contains(bytes),

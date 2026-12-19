@@ -39,9 +39,11 @@ use wayplorer_fs::{
 };
 
 mod menu;
+mod operations;
 mod tabs;
 
 use menu::MenuTarget;
+use operations::{Asking, Running, Undo};
 
 /// How tall a row of the Details view is.
 const ROW: f32 = 26.;
@@ -230,6 +232,11 @@ pub struct Explorer {
     /// Every tab's folder and history; the active one's are `path` and `history` meanwhile.
     tabs: Vec<(PathBuf, History)>,
     active_tab: usize,
+    /// A copy or move waiting for an answer about clashing names, and those under way.
+    asking: Option<Asking>,
+    running: Vec<Running>,
+    undo: Vec<Undo>,
+    redo: Vec<Undo>,
     places: Vec<Place>,
     /// Mounted drives, with their space once it's known.
     drives: Vec<(Drive, Option<Space>)>,
@@ -301,6 +308,10 @@ impl Explorer {
             pending_rename: None,
             tabs: vec![(path.clone(), History::default())],
             active_tab: 0,
+            asking: None,
+            running: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
             places: user_folders(&home),
             drives: Vec::new(),
             _pump: Task::ready(()),
@@ -352,6 +363,11 @@ impl Explorer {
     /// Lists `path` without touching history, in the view and sort it keeps.
     fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(&format!("{} — Wayplorer", display_name(&path)));
+        self.relist_path(path, cx);
+    }
+
+    /// Lists `path` (again), in the view and sort it keeps, without touching history.
+    fn relist_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let kept = self.settings.folder_view(&path);
         self.view = kept.view;
         self.sort_keys = kept.sort_keys();
@@ -887,6 +903,24 @@ impl Explorer {
                 return self.switch_tab(to, window, cx);
             }
             "n" if keys.control && keys.shift => return self.make_folder(window, cx),
+            "z" if keys.control && keys.shift && self.focus.is_focused(window) => {
+                return self.redo_last(cx);
+            }
+            "z" if keys.control && self.focus.is_focused(window) => return self.undo_last(cx),
+            "y" if keys.control && self.focus.is_focused(window) => return self.redo_last(cx),
+            "c" if keys.control && self.focus.is_focused(window) => {
+                return self.copy_selection(false, cx);
+            }
+            "x" if keys.control && self.focus.is_focused(window) => {
+                return self.copy_selection(true, cx);
+            }
+            "v" if keys.control && self.focus.is_focused(window) => {
+                let here = self.path.clone();
+                return self.paste_into(here, cx);
+            }
+            "d" if keys.control && self.focus.is_focused(window) => {
+                return self.duplicate_selection(cx);
+            }
             "t" if keys.control && keys.alt => {
                 let path = self.path.clone();
                 return self.terminal_here(path, cx);
@@ -2713,6 +2747,7 @@ impl Explorer {
             }
         }
         let zoom = self.settings.zoom;
+        let running = self.running_view(cx);
         div()
             .flex()
             .items_center()
@@ -2729,6 +2764,7 @@ impl Explorer {
                 |this| this.child(Spinner::new("still-listing").size(ButtonSize::Mini)),
             )
             .child(div().flex_1())
+            .children(running)
             .when_some(self.message.clone(), |this, message| {
                 this.child(div().text_color(theme.red).child(message))
             })
@@ -2952,6 +2988,7 @@ impl Render for Explorer {
             )
             .child(self.status_bar(cx))
             .children(self.menu_view(cx))
+            .children(self.asking_view(cx))
     }
 }
 
