@@ -38,6 +38,7 @@ use wayplorer_fs::{
     FolderWatch, list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
 };
 
+mod dnd;
 mod menu;
 mod operations;
 mod tabs;
@@ -246,6 +247,8 @@ pub struct Explorer {
     watch: Option<FolderWatch>,
     _watching: Task<()>,
     path_listed: Option<PathBuf>,
+    /// A folder hovered by a drag, and since when: it opens after a moment.
+    spring: Option<(PathBuf, Instant)>,
     /// Names to select again once a folder listed again is in.
     keep_selected: Vec<std::ffi::OsString>,
     /// Thumbnails: made, being made, or failed; those waiting; how many are being made.
@@ -330,6 +333,7 @@ impl Explorer {
             _watching: Task::ready(()),
             path_listed: None,
             keep_selected: Vec::new(),
+            spring: None,
             thumbs: Default::default(),
             thumb_queue: Default::default(),
             thumbs_making: 0,
@@ -1563,9 +1567,10 @@ impl Explorer {
         );
         // One hover and click target for everything about a place, its space bar included.
         let item = |id: (&'static str, usize), path: PathBuf, here: bool, pinned: bool| {
-            let (menu_path, tab_path) = (path.clone(), path.clone());
+            let (menu_path, tab_path, drop_path) = (path.clone(), path.clone(), path.clone());
             div()
                 .id(id)
+                .map(|element| self.drop_target(element, drop_path, true, cx))
                 .flex()
                 .flex_col()
                 .px_2()
@@ -2487,6 +2492,7 @@ impl Explorer {
         }
     }),
 )
+.map(|element| this.dnd_item(element, at, cx))
                                 .child(
                                     div()
                                         .flex_1()
@@ -2649,6 +2655,7 @@ impl Explorer {
         }
     }),
 )
+.map(|element| this.dnd_item(element, at, cx))
                                     .flex()
                                     .when(size.beside, |this| this.items_center().gap_2())
                                     .when(!size.beside, |this| {
@@ -3072,6 +3079,9 @@ impl Render for Explorer {
                                     .child(
                                         div()
                                             .id("items")
+                                            .map(|element| {
+                                                self.drop_target(element, self.path.clone(), false, cx)
+                                            })
                                             .track_focus(&self.focus)
                                             .on_mouse_down(
                                                 MouseButton::Right,
