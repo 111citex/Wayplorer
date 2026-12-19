@@ -1546,8 +1546,8 @@ impl Explorer {
                                 this.set_sort_keys(keys, cx);
                             }))
                             // Dragged onto another chip, it takes that chip's place.
-                            .on_drag(ChipDrag(at, key.field.label()), |drag, _, _, cx| {
-                                cx.new(|_| drag.clone())
+                            .on_drag(ChipDrag(at, key.field.label()), |drag, at, _, cx| {
+                                drag_chip(drag.1.into(), at, cx)
                             })
                             .on_drag_over::<ChipDrag>(move |style, _, _, _| style.bg(dropping))
                             .on_drop(cx.listener(move |this, drag: &ChipDrag, _, cx| {
@@ -2273,7 +2273,7 @@ impl Explorer {
                                 .child(format::size(entry.size)),
                         )
                         .cursor_grab()
-                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .on_drag(drag, |drag, at, _, cx| drag_chip(drag.label.clone(), at, cx))
                         .external_drag_payload(|drag: &ArchiveDrag, _, _| {
                             let path = archive::extract(&drag.archive, &drag.name).ok()?;
                             Some(ExternalDragPayload::Files(FileDragPaths::new([(path, false)])))
@@ -3309,17 +3309,40 @@ fn hover_bar(group: &'static str, handle: &ScrollHandle, cx: &Context<Explorer>)
 #[derive(Clone)]
 struct ChipDrag(usize, &'static str);
 
-impl Render for ChipDrag {
+/// What a drag shows: its label in a chip just by the pointer. The engine draws a drag's view
+/// from where the item was grabbed, so the view is padded by that much, and the chip lands at
+/// the pointer wherever the item was taken hold of.
+struct DragChip {
+    label: SharedString,
+    grabbed_at: waykit::Point<waykit::Pixels>,
+}
+
+fn drag_chip(
+    label: SharedString,
+    grabbed_at: waykit::Point<waykit::Pixels>,
+    cx: &mut App,
+) -> Entity<DragChip> {
+    cx.new(|_| DragChip { label, grabbed_at })
+}
+
+impl Render for DragChip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
-            .px_2p5()
-            .py_1()
-            .rounded(px(12.))
-            .bg(theme.accent)
-            .text_color(theme.on_accent)
-            .text_size(px(12.))
-            .child(self.1)
+            .pl(self.grabbed_at.x + px(10.))
+            .pt(self.grabbed_at.y + px(8.))
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(10.))
+                    .rounded_smoothing(1.)
+                    .bg(theme.accent)
+                    .text_color(theme.on_accent)
+                    .text_size(px(12.))
+                    .shadow_md()
+                    .child(self.label.clone()),
+            )
     }
 }
 
@@ -3597,19 +3620,6 @@ struct ArchiveDrag {
     label: SharedString,
 }
 
-impl Render for ArchiveDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_2p5()
-            .py_1()
-            .rounded(px(10.))
-            .bg(theme.accent)
-            .text_color(theme.on_accent)
-            .text_size(px(12.))
-            .child(self.label.clone())
-    }
-}
 
 /// The start of a text file, up to 64 KB, or `None` if it looks binary (it has NUL bytes).
 fn read_text_start(path: &Path) -> Option<String> {

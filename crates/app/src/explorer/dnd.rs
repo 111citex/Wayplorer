@@ -16,21 +16,6 @@ pub(super) struct FileDrag {
     label: SharedString,
 }
 
-impl Render for FileDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_2p5()
-            .py_1()
-            .rounded(px(10.))
-            .rounded_smoothing(1.)
-            .bg(theme.accent)
-            .text_color(theme.on_accent)
-            .text_size(px(12.))
-            .shadow_md()
-            .child(self.label.clone())
-    }
-}
 
 impl Explorer {
     /// What dragging the entry at `at` drags: the whole selection if it's in it, else itself.
@@ -99,7 +84,7 @@ impl Explorer {
     ) -> Stateful<Div> {
         let entry = &self.entries[at as usize];
         let element = element
-            .on_drag(self.drag_of(at), |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .on_drag(self.drag_of(at), |drag, at, _, cx| drag_chip(drag.label.clone(), at, cx))
             .external_drag_payload(|drag: &FileDrag, _, _| {
                 Some(ExternalDragPayload::Files(FileDragPaths::new(
                     drag.paths.iter().map(|path| (path.clone(), path.is_dir())),
