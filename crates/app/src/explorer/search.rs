@@ -37,6 +37,8 @@ pub(super) struct SearchState {
 /// what it's found so far, and whether it's done.
 pub(super) struct InsideRun {
     folder: PathBuf,
+    /// Whether it looks at names through every folder in it, not inside files.
+    names_only: bool,
     stop: Arc<AtomicBool>,
     looked: Arc<AtomicUsize>,
     found: Arc<Mutex<Vec<Hit>>>,
@@ -85,7 +87,9 @@ impl Explorer {
         let parsed = self.search.parsed.clone();
         let wanted = !parsed.words.trim().is_empty() || parsed.has_filters();
         if parsed.content.is_some() {
-            self.search_inside(cx);
+            self.search_inside(false, cx);
+        } else if self.settings.deep_search && wanted {
+            self.search_inside(true, cx);
         } else if let (Some(index), true) = (self.search.index.clone(), self.settings.indexing)
             && wanted
         {
@@ -125,11 +129,13 @@ impl Explorer {
         self.search_field.update(cx, |field, cx| field.focus(window, cx));
     }
 
-    /// Looks inside the files under the folder for the `content:` text, a moment after the
-    /// typing stops, showing what's found as it's found.
-    fn search_inside(&mut self, cx: &mut Context<Self>) {
+    /// Looks through everything under the folder, a moment after the typing stops, showing
+    /// what's found as it's found: inside files for the `content:` text, or, with
+    /// `names_only`, at names and details, through every folder in it.
+    fn search_inside(&mut self, names_only: bool, cx: &mut Context<Self>) {
         let run = InsideRun {
             folder: self.path.clone(),
+            names_only,
             stop: Arc::new(AtomicBool::new(false)),
             looked: Arc::new(AtomicUsize::new(0)),
             found: Arc::new(Mutex::new(Vec::new())),
@@ -149,8 +155,12 @@ impl Explorer {
             {
                 let (stop, done) = (stop.clone(), done.clone());
                 std::thread::spawn(move || {
-                    wayplorer_search::search_contents(&root, &query, hidden, &stop, &looked, &found)
-                        .ok();
+                    if names_only {
+                        wayplorer_search::search_names(&root, &query, hidden, &stop, &looked, &found);
+                    } else {
+                        wayplorer_search::search_contents(&root, &query, hidden, &stop, &looked, &found)
+                            .ok();
+                    }
                     done.store(true, Ordering::Relaxed);
                 });
             }
@@ -166,8 +176,10 @@ impl Explorer {
                         if let Some(run) = &this.search.inside {
                             let hits = run.found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                             for hit in &hits[this.search.results.len().min(hits.len())..] {
-                                this.search.results.push(Found { path: hit.path.clone(), folder: false });
-                                this.search.lines.push(hit.line.clone().into());
+                                this.search.results.push(Found { path: hit.path.clone(), folder: hit.folder });
+                                if !run.names_only {
+                                    this.search.lines.push(hit.line.clone().into());
+                                }
                             }
                         }
                         cx.notify();
@@ -299,7 +311,12 @@ impl Explorer {
         if let Some(run) = &self.search.inside
             && !run.done.load(Ordering::Relaxed)
         {
-            return Some(format!("Looking inside files… {} so far", run.looked.load(Ordering::Relaxed)));
+            let looked = run.looked.load(Ordering::Relaxed);
+            return Some(if run.names_only {
+                format!("Searching… {looked} looked at")
+            } else {
+                format!("Looking inside files… {looked} so far")
+            });
         }
         let (counted, _) = self.search.building.as_ref()?;
         Some(format!("Indexing… {} found", counted.load(Ordering::Relaxed)))
@@ -331,7 +348,10 @@ impl Explorer {
         let mut page = theme.label;
         page.alpha = 0.2;
         let count = self.search.results.len();
-        let inside = self.search.inside.as_ref().map(|run| {
+        let deep = self.search.inside.as_ref().filter(|run| run.names_only).map(|run| {
+            (run.done.load(Ordering::Relaxed), display_name(&run.folder).into_owned())
+        });
+        let inside = self.search.inside.as_ref().filter(|run| !run.names_only).map(|run| {
             (
                 run.done.load(Ordering::Relaxed),
                 display_name(&run.folder).into_owned(),
@@ -350,7 +370,20 @@ impl Explorer {
                     .py_1p5()
                     .text_size(px(12.))
                     .text_color(secondary)
-                    .child(match &inside {
+                    .child(match (&deep, &inside) {
+                        (Some((false, folder)), _) => {
+                            format!("Searching {folder} and every folder in it… {count} found")
+                        }
+                        (Some((true, folder)), _) if count == 0 => {
+                            format!("Nothing for “{asked}” in {folder} or the folders in it")
+                        }
+                        (Some((true, folder)), _) if count >= wayplorer_search::MOST_HITS => {
+                            format!("The first {count} found in {folder} and the folders in it")
+                        }
+                        (Some((true, folder)), _) => {
+                            format!("{count} found in {folder} and the folders in it")
+                        }
+                        (None, inside) => match inside {
                         Some((false, folder, text)) => {
                             format!("Looking inside the files in {folder} for “{text}”… {count} found")
                         }
@@ -366,6 +399,7 @@ impl Explorer {
                         None if count == 0 => format!("Nothing for “{asked}” in your files"),
                         None if count >= MOST => format!("The best {MOST} for “{asked}” in your files"),
                         None => format!("{count} found in your files"),
+                        },
                     }),
             )
             .child(
@@ -568,6 +602,37 @@ impl Explorer {
                         move |on, window, cx| {
                             let next = with_value(&text, "content", on.then_some(""));
                             this.update(cx, |this, cx| this.set_search_text(next, window, cx)).ok();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child("Deep recursive")
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(secondary)
+                                    .child("Every folder inside this one, to the end"),
+                            ),
+                    )
+                    .child(Toggle::new("deep-search", self.settings.deep_search).size(ButtonSize::Mini).on_change({
+                        let this = cx.entity().downgrade();
+                        move |on, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.settings.deep_search = on;
+                                this.settings.save();
+                                let query = this.search.query.clone();
+                                this.set_query(query, cx);
+                            })
+                            .ok();
                         }
                     })),
             )

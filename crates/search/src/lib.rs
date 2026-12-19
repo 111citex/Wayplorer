@@ -519,7 +519,9 @@ fn split_cmp(value: &str) -> (Option<Cmp>, &str) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
     pub path: PathBuf,
+    /// The line the text is on, searching inside files; empty searching names.
     pub line: String,
+    pub folder: bool,
 }
 
 /// Stops at a file's first match, keeping its line.
@@ -593,7 +595,7 @@ pub fn search_contents(
                 && let Some(line) = first.0
             {
                 let mut hits = found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                hits.push(Hit { path: path.to_path_buf(), line });
+                hits.push(Hit { path: path.to_path_buf(), line, folder: false });
                 if hits.len() >= MOST_HITS {
                     stop.store(true, Ordering::Relaxed);
                     return ignore::WalkState::Quit;
@@ -603,6 +605,56 @@ pub fn search_contents(
         })
     });
     Ok(())
+}
+
+/// Finds what's under `root`, at any depth, whose name and details pass `query` (all but
+/// `content:`), on every core with ripgrep's walker, as `fd` does: unless `hidden`, hidden
+/// files and what's in hidden folders are left out. Each goes to `found` as soon as it's found;
+/// `looked` counts what's been looked at; `stop` ends it early, as do `MOST_HITS`.
+pub fn search_names(
+    root: &Path,
+    query: &Query,
+    hidden: bool,
+    stop: &AtomicBool,
+    looked: &AtomicUsize,
+    found: &Mutex<Vec<Hit>>,
+) {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(!hidden)
+        .ignore(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .follow_links(false)
+        .threads(std::thread::available_parallelism().map_or(4, |cores| cores.get().min(16)))
+        .build_parallel();
+    walker.run(|| {
+        Box::new(move |entry| {
+            if stop.load(Ordering::Relaxed) {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return ignore::WalkState::Continue };
+            // The folder searched isn't one of its own results.
+            if entry.depth() == 0 {
+                return ignore::WalkState::Continue;
+            }
+            looked.fetch_add(1, Ordering::Relaxed);
+            let folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let name = entry.file_name().to_string_lossy();
+            // The name first, as it's free; the details only for those it passes.
+            if !query.name_matches(&name) || !query.matches_path(entry.path(), folder) {
+                return ignore::WalkState::Continue;
+            }
+            let mut hits = found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            hits.push(Hit { path: entry.path().to_path_buf(), line: String::new(), folder });
+            if hits.len() >= MOST_HITS {
+                stop.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            ignore::WalkState::Continue
+        })
+    });
 }
 
 #[cfg(test)]
@@ -677,6 +729,34 @@ mod tests {
         assert!(Query::parse("ext:rs,toml").matches("Cargo.toml", false, None));
         assert!(Query::parse("type:code").matches("main.rs", false, None));
         assert!(Query::parse("type:archive").matches("a.tar.gz", false, None));
+    }
+
+    #[test]
+    fn names_are_found_at_any_depth() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder.path().join("a/b/report")).unwrap();
+        std::fs::write(folder.path().join("a/b/Report.pdf"), "x").unwrap();
+        std::fs::write(folder.path().join("a/notes.txt"), "x").unwrap();
+        std::fs::create_dir_all(folder.path().join(".hidden")).unwrap();
+        std::fs::write(folder.path().join(".hidden/report.md"), "x").unwrap();
+        let (stop, looked) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let found = Mutex::new(Vec::new());
+        search_names(folder.path(), &Query::parse("report"), false, &stop, &looked, &found);
+        let mut names: Vec<_> = found
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.path.strip_prefix(folder.path()).unwrap().to_path_buf(), hit.folder))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [(PathBuf::from("a/b/Report.pdf"), false), (PathBuf::from("a/b/report"), true)]
+        );
+        // Kinds narrow it.
+        let found = Mutex::new(Vec::new());
+        search_names(folder.path(), &Query::parse("report type:folder"), false, &stop, &looked, &found);
+        assert_eq!(found.into_inner().unwrap().len(), 1);
     }
 
     #[test]

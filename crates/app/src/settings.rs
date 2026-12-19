@@ -252,6 +252,8 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Thumbnails in the Details views too, in place of the small file icons.
     pub thumbs_in_details: bool,
+    /// Searching looks through every folder inside the one shown, not only in it.
+    pub deep_search: bool,
     /// Keeps an index of all the user's files, for searching them all.
     pub indexing: bool,
     /// The terminal "Open Terminal Here" runs, if not the system's.
@@ -278,6 +280,7 @@ impl Default for Settings {
             pinned: Vec::new(),
             recent: Vec::new(),
             thumbs_in_details: false,
+            deep_search: true,
             indexing: false,
             terminal: None,
             default_view: FolderView::default(),

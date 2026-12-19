@@ -165,6 +165,65 @@ pub fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
     Ok(to)
 }
 
+/// Deletes `path` for good, folders with all that's in them; a link goes, not what it leads
+/// to. From a Trash, its `.trashinfo` goes too.
+pub fn delete_forever(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    if is_in_trash(path)
+        && let (Some(trash), Some(name)) = (path.parent().and_then(Path::parent), path.file_name())
+    {
+        let mut info_name = name.to_owned();
+        info_name.push(".trashinfo");
+        std::fs::remove_file(trash.join("info").join(info_name)).ok();
+    }
+    Ok(())
+}
+
+/// Where the home Trash keeps what's in it, made the first time it's asked for if it isn't
+/// there yet, so it can always be opened.
+pub fn trash_files() -> PathBuf {
+    static MADE: std::sync::Once = std::sync::Once::new();
+    let files = data_home().join("Trash/files");
+    MADE.call_once(|| {
+        std::fs::create_dir_all(&files).ok();
+        std::fs::create_dir_all(data_home().join("Trash/info")).ok();
+    });
+    files
+}
+
+/// Whether `path` is right inside a Trash's `files` folder: the home one or a drive's.
+pub fn is_in_trash(path: &Path) -> bool {
+    let Some(files) = path.parent() else { return false };
+    files.file_name().is_some_and(|name| name == "files")
+        && files.parent().and_then(Path::file_name).is_some_and(|trash| {
+            trash == "Trash" || trash.to_string_lossy().starts_with(".Trash-")
+        })
+}
+
+/// Deletes everything in the home Trash for good. Says how many items went.
+pub fn empty_trash() -> io::Result<usize> {
+    let files = trash_files();
+    let mut gone = 0;
+    for item in std::fs::read_dir(&files)? {
+        delete_forever(&item?.path())?;
+        gone += 1;
+    }
+    // Info files whose items are gone already.
+    if let Some(info) = files.parent().map(|trash| trash.join("info"))
+        && let Ok(left) = std::fs::read_dir(info)
+    {
+        for item in left.flatten() {
+            std::fs::remove_file(item.path()).ok();
+        }
+    }
+    Ok(gone)
+}
+
 /// Puts something back from the Trash where its `.trashinfo` says it came from, refusing to
 /// replace what's there now. Says where it went.
 pub fn restore_from_trash(trashed: &Path) -> io::Result<PathBuf> {
@@ -271,6 +330,31 @@ fn percent_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_for_good() {
+        let folder = tempfile::tempdir().unwrap();
+        let tree = folder.path().join("tree");
+        std::fs::create_dir_all(tree.join("deep")).unwrap();
+        std::fs::write(tree.join("deep/a.txt"), "a").unwrap();
+        let outside = folder.path().join("kept.txt");
+        std::fs::write(&outside, "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
+        delete_forever(&tree).unwrap();
+        assert!(!tree.exists());
+        // The link went, not what it led to.
+        assert!(outside.exists());
+        // From a Trash, its info file goes too.
+        let trash = folder.path().join("Trash");
+        std::fs::create_dir_all(trash.join("files")).unwrap();
+        std::fs::create_dir_all(trash.join("info")).unwrap();
+        std::fs::write(trash.join("files/x"), "x").unwrap();
+        std::fs::write(trash.join("info/x.trashinfo"), "[Trash Info]").unwrap();
+        assert!(is_in_trash(&trash.join("files/x")));
+        assert!(!is_in_trash(&outside));
+        delete_forever(&trash.join("files/x")).unwrap();
+        assert!(!trash.join("info/x.trashinfo").exists());
+    }
 
     #[test]
     fn free_names_count_up_before_the_extension() {

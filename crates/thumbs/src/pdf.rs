@@ -17,6 +17,13 @@ use hayro::{
     hayro_syntax::Pdf, render, vello_cpu::color::palette::css::WHITE,
 };
 
+/// A page drawn: its picture, and its width over its height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfPage {
+    pub file: PathBuf,
+    pub ratio: f32,
+}
+
 /// The most pages a preview shows.
 pub const MOST_PAGES: usize = 50;
 
@@ -42,7 +49,7 @@ pub fn render_pages(
     path: &Path,
     width: u32,
     stop: &AtomicBool,
-    pages: &Mutex<Vec<PathBuf>>,
+    pages: &Mutex<Vec<PdfPage>>,
 ) -> io::Result<usize> {
     let data = std::fs::read(path)?;
     let pdf = Pdf::new(data).map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -58,8 +65,8 @@ pub fn render_pages(
             break;
         }
         let file = folder.join(format!("{at}.png"));
+        let (page_width, page_height) = page.render_dimensions();
         if !file.exists() {
-            let (page_width, _) = page.render_dimensions();
             let scale = width as f32 / page_width.max(1.);
             let pixmap = render(
                 page,
@@ -74,7 +81,10 @@ pub fn render_pages(
             std::fs::write(&part, png)?;
             std::fs::rename(&part, &file)?;
         }
-        pages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(file);
+        pages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(PdfPage { file, ratio: page_width.max(1.) / page_height.max(1.) });
     }
     Ok(count)
 }
@@ -90,5 +100,5 @@ fn measure_pdf_pages() {
     let start = std::time::Instant::now();
     let count = render_pages(Path::new(&path), 900, &AtomicBool::new(false), &pages).unwrap();
     let pages = pages.into_inner().unwrap();
-    println!("{} of {count} pages in {:?}, first at {}", pages.len(), start.elapsed(), pages[0].display());
+    println!("{} of {count} pages in {:?}, first at {}", pages.len(), start.elapsed(), pages[0].file.display());
 }

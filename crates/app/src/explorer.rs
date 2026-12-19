@@ -38,6 +38,7 @@ use wayplorer_fs::{
     FolderWatch, list, open_with_default_app, resolve_typed_path, sort_order, space, user_folders,
 };
 
+mod dialogs;
 mod dnd;
 mod menu;
 mod operations;
@@ -227,6 +228,9 @@ pub struct Explorer {
     scroll: UniformListScrollHandle,
     /// Where the sidebar, the preview panel, and an archive's or text's preview are scrolled to.
     sidebar_scroll: ScrollHandle,
+    popover_scroll: ScrollHandle,
+    /// The window's height when last drawn, for how tall a panel may be.
+    viewport_height: f32,
     preview_scroll: ScrollHandle,
     inner_scroll: ScrollHandle,
     address: Entity<TextArea>,
@@ -256,6 +260,8 @@ pub struct Explorer {
     active_tab: usize,
     /// A copy or move waiting for an answer about clashing names, and those under way.
     asking: Option<Asking>,
+    /// A dialog open over the window.
+    dialog: Option<dialogs::Dialog>,
     running: Vec<Running>,
     undo: Vec<Undo>,
     redo: Vec<Undo>,
@@ -350,6 +356,8 @@ impl Explorer {
             focus,
             scroll: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
+            popover_scroll: ScrollHandle::new(),
+            viewport_height: 800.,
             preview_scroll: ScrollHandle::new(),
             inner_scroll: ScrollHandle::new(),
             address,
@@ -369,6 +377,7 @@ impl Explorer {
             tabs: vec![(path.clone(), History::default())],
             active_tab: 0,
             asking: None,
+            dialog: None,
             running: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1217,6 +1226,10 @@ impl Explorer {
                     self.start_rename(at, window, cx);
                 }
             }
+            // Shift + Delete deletes for good, after asking; so does Delete in the Trash.
+            "delete" if keys.shift || self.path.starts_with(wayplorer_fs::trash_files()) => {
+                self.ask_delete_forever(cx)
+            }
             "delete" => self.trash_selected(window, cx),
             "up" => self.move_cursor(Move::By(-line), keys.shift),
             "down" => self.move_cursor(Move::By(line), keys.shift),
@@ -1459,13 +1472,23 @@ impl Explorer {
     fn popover(&self, content: waykit::AnyElement, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let this = cx.entity().downgrade();
-        let panel = div()
-            .id("popover")
-            .w(px(POPOVER_INNER + 24.))
+        // At most three quarters of the window's height; past that, what's in it scrolls.
+        let inner = div()
+            .id("popover-scroll")
+            .max_h(px(self.viewport_height * 0.75))
+            .overflow_y_scroll()
+            .smooth_scroll()
+            .track_scroll(&self.popover_scroll)
             .p_3()
             .flex()
             .flex_col()
             .gap_2()
+            .child(content);
+        let panel = div()
+            .id("popover")
+            .relative()
+            .group("popover-bar")
+            .w(px(POPOVER_INNER + 24.))
             .rounded(px(14.))
             .rounded_smoothing(1.)
             .bg(theme.glass)
@@ -1478,7 +1501,8 @@ impl Explorer {
             .on_mouse_down_out(move |_, _, cx| {
                 this.update(cx, |this, cx| this.close_panel(cx)).ok();
             })
-            .child(content);
+            .child(inner)
+            .child(hover_bar("popover-bar", &self.popover_scroll, cx));
         div().absolute().bottom_0().right_0().child(
             deferred(
                 anchored()
@@ -1805,6 +1829,7 @@ impl Explorer {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let recent = self.recent_folders();
         let theme = cx.theme();
+        let separator = theme.separator;
         let heading = |text: &'static str| {
             div()
                 .px_2()
@@ -1895,6 +1920,15 @@ impl Explorer {
                 item(("place", at), place.path.clone(), place.path == self.path, false)
                     .child(label(icon, place.name.clone().into()))
             }))
+            .child({
+                let trash = wayplorer_fs::trash_files();
+                let here = self.path == trash;
+                item(("trash", 0), trash, here, false).child(label(icons::PLACE_TRASH, "Trash".into()))
+            })
+            // A thin line before what's remembered.
+            .when(!recent.is_empty(), |this| {
+                this.child(div().mx_2().mt_2().h(px(1.)).bg(separator))
+            })
             .when(!self.settings.pinned.is_empty(), |this| this.child(heading("Pinned")))
             .children(self.settings.pinned.iter().enumerate().map(|(at, path)| {
                 item(("pinned", at), path.clone(), *path == self.path, true)
@@ -2188,13 +2222,14 @@ impl Explorer {
             .flex_col()
             .items_center()
             .gap_3()
+            // Each page exactly its own shape, so pages sit an even gap apart.
             .children(pdf.pages.iter().map(|page| {
-                img(page.clone())
+                img(page.file.clone())
                     .w_full()
                     .flex_none()
-                    .object_fit(ObjectFit::Contain)
-                    .rounded(px(4.))
-                    .shadow_md()
+                    .aspect_ratio(page.ratio)
+                    .object_fit(ObjectFit::Fill)
+                    .rounded(px(3.))
             }))
             .when(pdf.count.is_none(), |this| {
                 this.child(Spinner::new("pdf-more").size(ButtonSize::Small))
@@ -3201,6 +3236,7 @@ impl Explorer {
         let thumb = (track * width / needs.max(1.)).clamp(24_f32.min(track), track);
         let at = (track - thumb) * self.side_offset / self.side_max.max(1.);
         let held = self.side_drag.is_some();
+        let bright = theme.scroll_thumb_active;
         div()
             .absolute()
             .left(px(4.))
@@ -3224,6 +3260,11 @@ impl Explorer {
                         theme.scroll_thumb_active
                     } else {
                         theme.scroll_thumb
+                    })
+                    // Brighter under the pointer, as the vertical one is.
+                    .hover_style(move |style| style.bg(bright))
+                    .transitions(|transitions| {
+                        transitions.bg(Duration::from_millis(150).with_easing(ease_in_out))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3405,13 +3446,13 @@ fn drag_chip(
 impl Render for DragChip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        // A point at the pointer, and the chip centered above it, its bottom edge just over
-        // the pointer's tip: readable, and what's under the pointer stays in sight.
+        // A point at the pointer, and the chip centered on it with the pointer's tip just inside
+        // its bottom edge, as if holding it: readable, and what's under it stays in sight.
         let chip = div()
             .absolute()
             .left(px(-200.))
             .w(px(400.))
-            .bottom(px(3.))
+            .bottom(px(-4.))
             .flex()
             .justify_center()
             .child(
@@ -3458,6 +3499,7 @@ impl Render for Explorer {
         self.update_preview_video(cx);
         self.step_zoom(window);
         self.time_message(cx);
+        self.viewport_height = f32::from(window.viewport_size().height);
         let preview_shown = self.preview_shown();
         let sideways = self.settings.fit == Fit::ScrollSideways;
 
@@ -3671,12 +3713,13 @@ impl Render for Explorer {
             .children(self.toast(cx))
             .children(self.menu_view(cx))
             .children(self.asking_view(cx))
+            .children(self.dialog_view(cx))
     }
 }
 
 /// A PDF's pages being drawn for the preview.
 struct PdfPreview {
-    pages: Vec<PathBuf>,
+    pages: Vec<wayplorer_thumbs::pdf::PdfPage>,
     count: Option<usize>,
     failed: Option<SharedString>,
     stop: Arc<std::sync::atomic::AtomicBool>,

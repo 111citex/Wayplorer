@@ -266,7 +266,51 @@ pub fn extract_all(path: &Path) -> io::Result<PathBuf> {
         });
     let folder = parent.join(wayplorer_fs::free_name(parent, std::ffi::OsStr::new(&stem)));
     std::fs::create_dir_all(&folder)?;
-    let done = match format(path)? {
+    if let Err(error) = unpack(path, &folder) {
+        std::fs::remove_dir_all(&folder).ok();
+        return Err(error);
+    }
+    Ok(folder)
+}
+
+/// Takes everything out of the archive at `path` straight into the folder it's in. What's
+/// already there under the same name is replaced with `replace`, else both are kept, the new
+/// one numbered. Says what came out, at the top level.
+pub fn extract_here(path: &Path, replace: bool) -> io::Result<Vec<PathBuf>> {
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    // Out of sight first, so a failure leaves nothing half done beside the archive.
+    let hidden = parent.join(wayplorer_fs::free_name(
+        parent,
+        std::ffi::OsStr::new(".wayplorer-extracting"),
+    ));
+    std::fs::create_dir_all(&hidden)?;
+    let result = unpack(path, &hidden).and_then(|()| {
+        let mut out = Vec::new();
+        for item in std::fs::read_dir(&hidden)? {
+            let item = item?;
+            let name = item.file_name();
+            let mut to = parent.join(&name);
+            if std::fs::symlink_metadata(&to).is_ok() {
+                if replace {
+                    wayplorer_fs::delete_forever(&to)?;
+                } else {
+                    to = parent.join(wayplorer_fs::free_name(parent, &name));
+                }
+            }
+            std::fs::rename(item.path(), &to)?;
+            out.push(to);
+        }
+        Ok(out)
+    });
+    std::fs::remove_dir_all(&hidden).ok();
+    result
+}
+
+/// Takes everything out of the archive at `path` into `folder`, which is there already.
+/// Entries can't land outside it.
+fn unpack(path: &Path, folder: &Path) -> io::Result<()> {
+    let folder = folder.to_path_buf();
+    match format(path)? {
         Format::Zip => zip::ZipArchive::new(File::open(path)?)
             .and_then(|mut archive| archive.extract(&folder))
             .map_err(io::Error::other),
@@ -287,12 +331,7 @@ pub fn extract_all(path: &Path) -> io::Result<PathBuf> {
                 Err(io::Error::other("unrar couldn't take it all out"))
             }
         }
-    };
-    if let Err(error) = done {
-        std::fs::remove_dir_all(&folder).ok();
-        return Err(error);
     }
-    Ok(folder)
 }
 
 /// Puts `paths` (folders with all that's in them) into a new ZIP file called `to`.
@@ -387,6 +426,24 @@ pub fn parents_of(name: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extracting_here_keeps_both() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "old").unwrap();
+        std::fs::write(folder.path().join("b.txt"), "b").unwrap();
+        let zip = folder.path().join("pack.zip");
+        super::compress(&[folder.path().join("a.txt"), folder.path().join("b.txt")], &zip).unwrap();
+        std::fs::write(folder.path().join("a.txt"), "changed").unwrap();
+        let out = super::extract_here(&zip, false).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(std::fs::read_to_string(folder.path().join("a.txt")).unwrap(), "changed");
+        assert_eq!(std::fs::read_to_string(folder.path().join("a 2.txt")).unwrap(), "old");
+        super::extract_here(&zip, true).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.path().join("a.txt")).unwrap(), "old");
+        // Nothing left out of sight.
+        assert!(!folder.path().join(".wayplorer-extracting").exists());
+    }
+
     #[test]
     fn listings_become_trees() {
         let entry = |name: &str, folder| super::ArchiveEntry { name: name.into(), size: 0, folder };

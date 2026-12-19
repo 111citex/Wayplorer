@@ -44,7 +44,7 @@ impl Explorer {
     }
 
     /// The selected entries' full paths.
-    fn selected_paths(&self) -> Vec<PathBuf> {
+    pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
         self.selected
             .iter()
             .map(|&at| self.path.join(&self.entries[at as usize].name))
@@ -115,6 +115,10 @@ impl Explorer {
 
     /// Puts a text field over the entry's name; Enter renames it, Escape leaves it.
     pub(super) fn start_rename(&mut self, at: u32, window: &mut Window, cx: &mut Context<Self>) {
+        // The icon views have no room to type a name in place: a dialog asks for it.
+        if !self.view.is_details() || self.showing_results() {
+            return self.rename_in_dialog(at, window, cx);
+        }
         let entry = &self.entries[at as usize];
         let name = entry.name.to_string_lossy().into_owned();
         let stem = name_stem(&name, entry.is_folder());
@@ -134,7 +138,7 @@ impl Explorer {
         cx.notify();
     }
 
-    fn finish_rename(&mut self, at: u32, to: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_rename(&mut self, at: u32, to: String, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming = None;
         window.focus(&self.focus, cx);
         let Some(entry) = self.entries.get(at as usize) else {
@@ -164,33 +168,6 @@ impl Explorer {
         self.renaming = None;
         window.focus(&self.focus, cx);
         cx.notify();
-    }
-
-    /// Takes everything out of the selected archive into a folder beside it, off the window's
-    /// thread.
-    pub(super) fn extract_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.selected_paths().pop() else { return };
-        self.message = Some(format!("Extracting {}…", display_name(&path)).into());
-        cx.spawn(async move |this, cx| {
-            let done = cx
-                .background_executor()
-                .spawn(async move { crate::archive::extract_all(&path) })
-                .await;
-            this.update(cx, |this, cx| {
-                match done {
-                    Ok(folder) => {
-                        this.message = None;
-                        this.push_undo(Undo::Made(vec![folder.clone()]));
-                        this.relist(cx);
-                        this.keep_selected = folder.file_name().map(ToOwned::to_owned).into_iter().collect();
-                    }
-                    Err(error) => this.message = Some(format!("Couldn't extract it: {error}").into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Puts the selection into a new ZIP beside it, off the window's thread.
@@ -225,6 +202,31 @@ impl Explorer {
             .ok();
         })
         .detach();
+    }
+
+    /// Puts the selection back from the Trash where it came from.
+    pub(super) fn put_back_selected(&mut self, cx: &mut Context<Self>) {
+        let mut back = Vec::new();
+        let mut failed = Vec::new();
+        for path in self.selected_paths() {
+            match wayplorer_fs::restore_from_trash(&path) {
+                Ok(to) => back.push(to),
+                Err(error) => failed.push(format!("{}: {error}", display_name(&path))),
+            }
+        }
+        if !back.is_empty() {
+            self.message = Some(if back.len() == 1 {
+                format!("Put back in {}", back[0].parent().map(display_name).unwrap_or_default())
+            } else {
+                format!("Put back {} items", back.len())
+            }
+            .into());
+            self.push_undo(Undo::Untrashed(back));
+        }
+        if let Some(first) = failed.first() {
+            self.message = Some(format!("Couldn't put it back. {first}").into());
+        }
+        self.relist(cx);
     }
 
     pub(super) fn set_pinned(&mut self, folder: PathBuf, pinned: bool, cx: &mut Context<Self>) {
@@ -306,6 +308,9 @@ impl Explorer {
                     ),
                 );
                 items.push(item("Refresh", |this, window, cx| this.refresh(window, cx)));
+                if self.path == wayplorer_fs::trash_files() {
+                    items.push(item("Empty Trash…", |this, _, cx| this.ask_empty_trash(cx)));
+                }
             }
             MenuTarget::Files => {
                 let single = self.only_selected();
@@ -339,7 +344,7 @@ impl Explorer {
                     }
                 }
                 if single.is_some_and(|entry| !entry.is_folder() && crate::archive::can_list(&entry.name)) {
-                    items.push(item("Extract Here", |this, _, cx| this.extract_selected(cx)));
+                    items.push(item("Extract…", |this, _, cx| this.ask_extract(cx)));
                 }
                 items.push(item("Compress to ZIP", |this, _, cx| this.compress_selected(cx)));
                 if single_folder {
@@ -395,9 +400,14 @@ impl Explorer {
                         },
                     ));
                 }
-                items.push(item("Move to Trash", |this, window, cx| {
-                    this.trash_selected(window, cx)
-                }));
+                if self.path.starts_with(wayplorer_fs::trash_files()) {
+                    items.push(item("Put Back", |this, _, cx| this.put_back_selected(cx)));
+                    items.push(item("Delete for Good…", |this, _, cx| this.ask_delete_forever(cx)));
+                } else {
+                    items.push(item("Move to Trash", |this, window, cx| {
+                        this.trash_selected(window, cx)
+                    }));
+                }
             }
         }
         let close = {
@@ -424,7 +434,7 @@ impl Explorer {
 
 /// Where a name's own part ends, before its extensions: `notes` in `notes.tar.gz`. A dot file's
 /// leading dot doesn't count, and a folder's whole name is its own.
-fn name_stem(name: &str, folder: bool) -> usize {
+pub(super) fn name_stem(name: &str, folder: bool) -> usize {
     if folder {
         return name.len();
     }

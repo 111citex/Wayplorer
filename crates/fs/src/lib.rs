@@ -13,7 +13,8 @@ mod sort;
 mod watch;
 
 pub use actions::{
-    free_name, move_to_trash, new_folder, open_terminal, rename, restore_from_trash,
+    delete_forever, empty_trash, free_name, is_in_trash, move_to_trash, new_folder, open_terminal,
+    rename, restore_from_trash, trash_files,
 };
 pub use ops::{OnConflict, OpKind, Outcome, Progress, conflicts, is_partial_copy, run, start};
 pub use listing::{Entry, Kind, ListEvent, Listing, Meta, RealFs, Source, list};
