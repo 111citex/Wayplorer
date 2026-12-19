@@ -114,8 +114,8 @@ impl Explorer {
         E: InteractiveElement + 'static,
     {
         let highlight = cx.theme().selection;
-        let (inside, outside, itself, springing) =
-            (folder.clone(), folder.clone(), folder.clone(), folder);
+        let (inside, outside, archived, itself, springing) =
+            (folder.clone(), folder.clone(), folder.clone(), folder.clone(), folder);
         let element = if light {
             element
                 .on_drag_over::<FileDrag>(move |style, drag: &FileDrag, _, _| {
@@ -126,6 +126,7 @@ impl Explorer {
                     }
                 })
                 .on_drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(highlight))
+                .on_drag_over::<ArchiveDrag>(move |style, _, _, _| style.bg(highlight))
         } else {
             element
         };
@@ -135,6 +136,16 @@ impl Explorer {
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 this.drop_files(paths.paths().to_vec(), outside.clone(), window, cx)
+            }))
+            // A file from an archive's preview: taken out, then copied in.
+            .on_drop(cx.listener(move |this, drag: &ArchiveDrag, window, cx| {
+                match crate::archive::extract(&drag.archive, &drag.name) {
+                    Ok(taken) => this.drop_files(vec![taken], archived.clone(), window, cx),
+                    Err(error) => {
+                        this.message = Some(format!("Couldn't take it out: {error}").into());
+                        cx.notify();
+                    }
+                }
             }));
         if !spring {
             return element;

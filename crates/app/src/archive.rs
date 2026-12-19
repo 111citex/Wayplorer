@@ -339,8 +339,69 @@ pub fn compress(paths: &[PathBuf], to: &Path) -> io::Result<()> {
     }
 }
 
+/// The entries as a tree, ready to show: every folder there (some archives leave folders out,
+/// naming only the files in them), each followed by what's in it, folders first, then by name.
+pub fn as_tree(entries: Vec<ArchiveEntry>) -> Vec<ArchiveEntry> {
+    use std::collections::BTreeMap;
+    // Every entry by its path without a trailing slash, folders made up where only implied.
+    let mut all: BTreeMap<String, ArchiveEntry> = BTreeMap::new();
+    for entry in entries {
+        let path = entry.name.trim_end_matches('/').to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let mut parent = path.as_str();
+        while let Some((above, _)) = parent.rsplit_once('/') {
+            all.entry(above.to_string()).or_insert_with(|| ArchiveEntry {
+                name: format!("{above}/"),
+                size: 0,
+                folder: true,
+            });
+            parent = above;
+        }
+        all.insert(path, entry);
+    }
+    // Folders first, then names, at each level: compared piece by piece.
+    let mut ordered: Vec<ArchiveEntry> = all.into_values().collect();
+    let key = |entry: &ArchiveEntry| -> Vec<(bool, String)> {
+        let path = entry.name.trim_end_matches('/');
+        let pieces: Vec<&str> = path.split('/').collect();
+        pieces
+            .iter()
+            .enumerate()
+            .map(|(at, piece)| {
+                let is_folder = at + 1 < pieces.len() || entry.folder;
+                (!is_folder, piece.to_lowercase())
+            })
+            .collect()
+    };
+    ordered.sort_by_cached_key(key);
+    ordered
+}
+
+/// The folders that hold `name`, outermost first: `a/` and `a/b/` for `a/b/c.txt`.
+pub fn parents_of(name: &str) -> impl Iterator<Item = &str> {
+    let path = name.trim_end_matches('/');
+    path.match_indices('/').map(move |(at, _)| &path[..at])
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn listings_become_trees() {
+        let entry = |name: &str, folder| super::ArchiveEntry { name: name.into(), size: 0, folder };
+        let tree = super::as_tree(vec![
+            entry("b.txt", false),
+            entry("src/z.rs", false),
+            entry("src/deep/x.rs", false),
+            entry("A.md", false),
+        ]);
+        let names: Vec<&str> = tree.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["src/", "src/deep/", "src/deep/x.rs", "src/z.rs", "A.md", "b.txt"]);
+        let parents: Vec<&str> = super::parents_of("a/b/c.txt").collect();
+        assert_eq!(parents, ["a", "a/b"]);
+    }
+
     use super::*;
     use std::io::Write;
 

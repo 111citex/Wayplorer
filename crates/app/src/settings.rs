@@ -250,6 +250,8 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// The folders last visited, latest first, for the sidebar's Recent.
     pub recent: Vec<PathBuf>,
+    /// Thumbnails in the Details views too, in place of the small file icons.
+    pub thumbs_in_details: bool,
     /// Keeps an index of all the user's files, for searching them all.
     pub indexing: bool,
     /// The terminal "Open Terminal Here" runs, if not the system's.
@@ -275,6 +277,7 @@ impl Default for Settings {
             fit: Fit::default(),
             pinned: Vec::new(),
             recent: Vec::new(),
+            thumbs_in_details: false,
             indexing: false,
             terminal: None,
             default_view: FolderView::default(),

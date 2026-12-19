@@ -195,6 +195,8 @@ pub struct Explorer {
     preview_archive: Option<Result<Vec<ArchiveEntry>, SharedString>>,
     /// A PDF's pages, drawn so far, out of how many it has (once known), or why it couldn't be.
     preview_pdf: Option<PdfPreview>,
+    /// The archive's folders opened in its preview, by their paths inside it.
+    archive_open: std::collections::HashSet<String>,
     _preview_load: Task<()>,
     /// How far the files are scrolled sideways, as far as they can be, and a thumb being
     /// dragged: where it began, and the scroll then.
@@ -330,6 +332,7 @@ impl Explorer {
             preview_text: None,
             preview_archive: None,
             preview_pdf: None,
+            archive_open: Default::default(),
             _preview_load: Task::ready(()),
             side_offset: 0.,
             side_max: 0.,
@@ -1728,6 +1731,16 @@ impl Explorer {
                 |this, on, cx| this.set_indexing(on, cx),
             ))
             .child(row(
+                "thumbs-in-details",
+                "Thumbnails in Details too",
+                self.settings.thumbs_in_details,
+                |this, on, cx| {
+                    this.settings.thumbs_in_details = on;
+                    this.settings.save();
+                    cx.notify();
+                },
+            ))
+            .child(row(
                 "single-click",
                 "Open with a single click",
                 self.settings.single_click_opens,
@@ -2050,11 +2063,23 @@ impl Explorer {
             self._preview_load = cx.spawn(async move |this, cx| {
                 let listed = cx
                     .background_executor()
-                    .spawn(async move { archive::list(&path) })
+                    .spawn(async move { archive::list(&path).map(archive::as_tree) })
                     .await
                     .map_err(|error| SharedString::from(error.to_string()));
                 this.update(cx, |this, cx| {
                     if this.preview_for == Some(at) {
+                        // Only the outermost folders open at first: usually the one the
+                        // archive was made from.
+                        this.archive_open = listed
+                            .as_ref()
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .filter(|entry| entry.folder && !entry.name.trim_end_matches('/').contains('/'))
+                                    .map(|entry| entry.name.trim_end_matches('/').to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         this.preview_archive = Some(listed);
                         cx.notify();
                     }
@@ -2233,9 +2258,20 @@ impl Explorer {
             .track_scroll(&self.inner_scroll)
             .p_1()
             .text_size(px(12.))
-            .children(entries.iter().take(SHOWN).enumerate().map(|(at, entry)| {
+            .children(
+                entries
+                    .iter()
+                    .enumerate()
+                    // Shown while every folder it's in is open.
+                    .filter(|(_, entry)| {
+                        archive::parents_of(&entry.name).all(|folder| self.archive_open.contains(folder))
+                    })
+                    .take(SHOWN)
+                    .map(|(at, entry)| {
                 let trimmed = entry.name.trim_end_matches('/');
                 let depth = trimmed.matches('/').count() as f32;
+                let open = entry.folder && self.archive_open.contains(trimmed);
+                let folder_key = trimmed.to_string();
                 let short: SharedString =
                     trimmed.rsplit('/').next().unwrap_or(trimmed).to_string().into();
                 let drag = ArchiveDrag {
@@ -2254,6 +2290,28 @@ impl Explorer {
                     .rounded(px(6.))
                     .rounded_smoothing(1.)
                     .hover_style(move |style| style.bg(hover))
+                    // A folder's arrow, turned down while it's open; a file keeps its place.
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(10.))
+                            .when(entry.folder, |this| {
+                                this.child(
+                                    svg()
+                                        .data(if open { icons::CHEVRON_DOWN } else { icons::FORWARD })
+                                        .size(px(10.))
+                                        .text_color(secondary),
+                                )
+                            }),
+                    )
+                    .when(entry.folder, |this| {
+                        this.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.archive_open.remove(&folder_key) {
+                                this.archive_open.insert(folder_key.clone());
+                            }
+                            cx.notify();
+                        }))
+                    })
                     .child(if entry.folder {
                         svg()
                             .data(icons::FOLDER)
@@ -2302,6 +2360,8 @@ impl Explorer {
         let view = div()
             .id("text-preview")
             .size_full()
+            // Its text can be selected and copied.
+            .text_selectable(true)
             .overflow_y_scroll()
             .smooth_scroll()
             .track_scroll(&self.inner_scroll)
@@ -2499,12 +2559,13 @@ impl Explorer {
                 .gap_3()
                 .text_size(px(12.))
                 .child(div().flex_none().text_color(secondary).child(name))
-                .child(div().min_w_0().truncate().text_right().child(value))
+                .child(div().min_w_0().truncate().text_right().text_selectable(true).child(value))
         };
         let title = |text: String| {
             div()
                 .text_size(px(15.))
                 .font_weight(waykit::FontWeight::SEMIBOLD)
+                .text_selectable(true)
                 .child(text)
         };
         // Where the content goes: the whole panel when it's content only.
@@ -2816,6 +2877,15 @@ impl Explorer {
                 range
                     .filter_map(|row| {
                         let at = *this.rows.get(row)?;
+                        // With the setting on, pictures and videos show their thumbnails here too.
+                        let thumb = if this.settings.thumbs_in_details {
+                            let entry = &this.entries[at as usize];
+                            (!entry.is_folder() && wayplorer_thumbs::can_thumbnail(&entry.name))
+                                .then(|| this.path.join(&entry.name))
+                        } else {
+                            None
+                        }
+                        .and_then(|path| this.thumb_for(path, icon_size * 2., cx));
                         let entry = &this.entries[at as usize];
                         let folder = entry.is_folder();
                         let selected = this.selected.contains(&at);
@@ -2895,6 +2965,13 @@ impl Explorer {
                                                 .flex_none()
                                                 .size(px(icon_size))
                                                 .text_color(icon)
+                                                .into_any_element()
+                                        } else if let Some(thumb) = thumb {
+                                            img(thumb)
+                                                .flex_none()
+                                                .size(px(icon_size))
+                                                .object_fit(ObjectFit::Contain)
+                                                .rounded(px(3.))
                                                 .into_any_element()
                                         } else {
                                             file_icon(
@@ -3328,9 +3405,15 @@ fn drag_chip(
 impl Render for DragChip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
-            .pl(self.grabbed_at.x + px(10.))
-            .pt(self.grabbed_at.y + px(8.))
+        // A point at the pointer, and the chip centered above it, its bottom edge just over
+        // the pointer's tip: readable, and what's under the pointer stays in sight.
+        let chip = div()
+            .absolute()
+            .left(px(-200.))
+            .w(px(400.))
+            .bottom(px(3.))
+            .flex()
+            .justify_center()
             .child(
                 div()
                     .px_2p5()
@@ -3341,8 +3424,14 @@ impl Render for DragChip {
                     .text_color(theme.on_accent)
                     .text_size(px(12.))
                     .shadow_md()
+                    .truncate()
+                    .max_w(px(360.))
                     .child(self.label.clone()),
-            )
+            );
+        div()
+            .pl(self.grabbed_at.x)
+            .pt(self.grabbed_at.y)
+            .child(div().relative().size_0().child(chip))
     }
 }
 
@@ -3373,17 +3462,18 @@ impl Render for Explorer {
         let sideways = self.settings.fit == Fit::ScrollSideways;
 
         // How many items fit across a line of an Icons view, beside the sidebar and preview.
-        let beside = f32::from(window.viewport_size().width)
-            - self.settings.sidebar_width
-            - EDGE
-            - 18.
-            - if preview_shown {
-                self.preview_width() + EDGE
-            } else {
-                0.
-            };
+        let preview_room = if preview_shown {
+            self.preview_width() + EDGE
+        } else {
+            0.
+        };
+        let beside =
+            f32::from(window.viewport_size().width) - self.settings.sidebar_width - EDGE - 18. - preview_room;
+        // Scrolling sideways, the files are laid out as if the preview weren't there, and go on
+        // under it: opening the preview never squeezes or rewraps them.
+        let lay_out_in = if sideways { beside + preview_room } else { beside };
         let item = cell(self.view).width;
-        self.per_line = ((beside / item).floor() as usize).max(1);
+        self.per_line = ((lay_out_in / item).floor() as usize).max(1);
         // Squeezed, the items share out the whole width; otherwise they keep theirs.
         self.cell_width = if sideways {
             item
@@ -3392,7 +3482,10 @@ impl Render for Explorer {
         };
         // The width the files need before they scroll sideways.
         let needs = if self.view.is_details() {
-            MIN_NAME + self.settings.columns.iter().sum::<f32>() + 40.
+            let columns = MIN_NAME + self.settings.columns.iter().sum::<f32>() + 40.;
+            if sideways { columns.max(lay_out_in) } else { columns }
+        } else if sideways {
+            self.per_line as f32 * item + 12.
         } else {
             item + 12.
         };
