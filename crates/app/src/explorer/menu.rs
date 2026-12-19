@@ -202,6 +202,14 @@ impl Explorer {
         }
     }
 
+    /// Shows `path` in a Wayplorer window: the one open as a new tab, else a new one.
+    pub(super) fn show_in_wayplorer(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(error) = crate::dbus::show_in_explorer(path) {
+            self.message = Some(format!("Couldn't show it in Wayplorer: {error}").into());
+            cx.notify();
+        }
+    }
+
     /// Puts the selection back from the Trash where it came from.
     pub(super) fn put_back_selected(&mut self, cx: &mut Context<Self>) {
         let mut back = Vec::new();
@@ -296,6 +304,7 @@ impl Explorer {
             }
             MenuTarget::Result(at) => {
                 let at = *at;
+                let picking = self.picker.is_some();
                 let result_item = |label: &'static str, run: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
                     let this = this.clone();
                     MenuItem::new(label, move |window, cx| {
@@ -307,7 +316,29 @@ impl Explorer {
                         .ok();
                     })
                 };
-                items.push(result_item("Open", |this, at, window, cx| this.open_result(at, window, cx)));
+                if picking {
+                    // In a picker: picked, as the app asked; or opened, or shown in Wayplorer.
+                    items.push(result_item("Select", |this, at, window, cx| {
+                        this.select_result(at);
+                        this.accept_pick(window, cx)
+                    }));
+                    items.push(result_item("Open", |this, at, _, cx| {
+                        if let Some(found) = this.search.results.get(at)
+                            && let Err(error) = open_with_default_app(&found.path)
+                        {
+                            this.message = Some(format!("Couldn't open it: {error}").into());
+                            cx.notify();
+                        }
+                    }));
+                    items.push(result_item("Show in Wayplorer", |this, at, _, cx| {
+                        if let Some(found) = this.search.results.get(at) {
+                            let path = found.path.clone();
+                            this.show_in_wayplorer(&path, cx);
+                        }
+                    }));
+                } else {
+                    items.push(result_item("Open", |this, at, window, cx| this.open_result(at, window, cx)));
+                }
                 items.push(result_item("Show in Folder", |this, at, window, cx| {
                     this.show_result_in_folder(at, window, cx)
                 }));
@@ -374,6 +405,29 @@ impl Explorer {
             MenuTarget::Files => {
                 let single = self.only_selected();
                 let single_folder = single.filter(|entry| entry.is_folder()).is_some();
+                // In a picker, picking comes first; then opening it with its app, or showing it
+                // in a Wayplorer window (the one open, else a new one).
+                if self.picker.is_some() {
+                    items.push(item(
+                        if self.picking_only_a_folder() { "Open" } else { "Select" },
+                        |this, window, cx| this.accept_pick(window, cx),
+                    ));
+                    if single.is_some_and(|entry| !entry.is_folder()) {
+                        items.push(item("Open with Its App", |this, _, cx| {
+                            if let Some(path) = this.selected_paths().pop()
+                                && let Err(error) = open_with_default_app(&path)
+                            {
+                                this.message = Some(format!("Couldn't open it: {error}").into());
+                                cx.notify();
+                            }
+                        }));
+                    }
+                    items.push(item("Show in Wayplorer", |this, _, cx| {
+                        if let Some(path) = this.selected_paths().pop() {
+                            this.show_in_wayplorer(&path, cx);
+                        }
+                    }));
+                }
                 items.push(item("Open", |this, window, cx| {
                     if let Some(&at) = this.selected.first() {
                         this.open(at, window, cx);

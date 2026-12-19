@@ -267,6 +267,8 @@ pub struct Settings {
     pub wrap_results: bool,
     /// Drives from UDisks2 hidden from the sidebar.
     pub hidden_drives: Vec<HiddenDrive>,
+    /// Whether file pickers show the preview panel.
+    pub picker_preview: bool,
     /// Keeps an index of all the user's files, for searching them all.
     pub indexing: bool,
     /// The terminal "Open Terminal Here" runs, if not the system's.
@@ -296,6 +298,7 @@ impl Default for Settings {
             deep_search: true,
             wrap_results: false,
             hidden_drives: Vec::new(),
+            picker_preview: true,
             indexing: false,
             terminal: None,
             default_view: FolderView::default(),

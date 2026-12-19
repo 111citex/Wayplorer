@@ -98,14 +98,22 @@ impl Explorer {
 
     /// Answers the app with what's picked, and closes the window.
     pub(super) fn accept_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected: Vec<(PathBuf, bool)> = self
-            .selected
-            .iter()
-            .map(|&at| {
-                let entry = &self.entries[at as usize];
-                (self.path.join(&entry.name), entry.is_folder())
-            })
-            .collect();
+        // While search results show, the one selected is what's picked.
+        let selected: Vec<(PathBuf, bool)> = if self.showing_results() {
+            self.search
+                .result_entry
+                .iter()
+                .map(|(path, entry)| (path.clone(), entry.is_folder()))
+                .collect()
+        } else {
+            self.selected
+                .iter()
+                .map(|&at| {
+                    let entry = &self.entries[at as usize];
+                    (self.path.join(&entry.name), entry.is_folder())
+                })
+                .collect()
+        };
         let here = self.path.clone();
         let Some(picker) = &mut self.picker else {
             return;
@@ -166,6 +174,19 @@ impl Explorer {
         window.remove_window();
     }
 
+    /// Whether what's selected for picking is a folder alone, which Open goes into rather
+    /// than picks.
+    pub(super) fn picking_only_a_folder(&self) -> bool {
+        if self.showing_results() {
+            return self.search.result_entry.as_ref().is_some_and(|(_, entry)| entry.is_folder());
+        }
+        let mut selected = self.selected.iter();
+        matches!(
+            (selected.next(), selected.next()),
+            (Some(&at), None) if self.entries[at as usize].is_folder()
+        )
+    }
+
     pub(super) fn cancel_pick(&mut self, window: &mut Window) {
         if let Some(picker) = &mut self.picker {
             picker.pick.cancel();
@@ -177,14 +198,13 @@ impl Explorer {
     pub(super) fn picker_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let picker = self.picker.as_ref()?;
         let theme = cx.theme();
-        let accept = picker.pick.accept_label.clone().unwrap_or_else(|| {
-            match picker.pick.kind {
-                PickKind::Open { folders: true, .. } => "Choose",
-                PickKind::Open { .. } => "Open",
-                _ => "Save",
-            }
-            .into()
-        });
+        let accept: String = match picker.pick.kind {
+            // Says what pressing it does with what's selected.
+            PickKind::Open { folders: true, .. } => "Select Folder".into(),
+            PickKind::Open { .. } if self.picking_only_a_folder() => "Open".into(),
+            PickKind::Open { .. } => "Select".into(),
+            _ => picker.pick.accept_label.clone().unwrap_or_else(|| "Save".into()),
+        };
         let filter_name = picker
             .filter
             .and_then(|at| picker.pick.filters.get(at))

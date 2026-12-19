@@ -414,6 +414,11 @@ impl Explorer {
         let Some(found) = self.search.results.get(at).cloned() else {
             return;
         };
+        // In a picker, a file is picked, as a double click on one in a folder does.
+        if self.picker.is_some() && !found.folder {
+            self.select_result(at);
+            return self.accept_pick(window, cx);
+        }
         if found.folder {
             self.clear_search(window, cx);
             self.go(found.path, window, cx);

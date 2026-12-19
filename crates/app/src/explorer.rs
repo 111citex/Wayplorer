@@ -1319,13 +1319,29 @@ impl Explorer {
                 self.typed.0.push_str(&typed.to_lowercase());
                 self.typed.1 = Instant::now();
                 let wanted = self.typed.0.clone();
-                if let Some(at) = self.rows.iter().copied().find(|&at| {
+                // The same letter again and again goes through every name starting with it,
+                // from the one after the selection, round to the top: as in Explorer. A
+                // longer prefix looks from the selection itself.
+                let mut letters = wanted.chars();
+                let first = letters.next();
+                let repeated = first.is_some_and(|first| letters.all(|letter| letter == first));
+                let (prefix, from_next) = match first {
+                    Some(first) if repeated => (first.to_string(), true),
+                    _ => (wanted.clone(), false),
+                };
+                let count = self.rows.len();
+                let start = self
+                    .cursor
+                    .and_then(|at| self.row_of(at))
+                    .map_or(0, |row| if from_next { row + 1 } else { row });
+                let found = (0..count).map(|step| self.rows[(start + step) % count.max(1)]).find(|&at| {
                     self.entries[at as usize]
                         .name
                         .to_string_lossy()
                         .to_lowercase()
-                        .starts_with(&wanted)
-                }) {
+                        .starts_with(&prefix)
+                });
+                if let Some(at) = found {
                     self.select_only(at);
                     self.reveal(at);
                 }
@@ -1814,6 +1830,16 @@ impl Explorer {
                 |this, on, cx| this.set_indexing(on, cx),
             ))
             .child(row(
+                "picker-preview",
+                "Preview panel in file pickers",
+                self.settings.picker_preview,
+                |this, on, cx| {
+                    this.settings.picker_preview = on;
+                    this.settings.save();
+                    cx.notify();
+                },
+            ))
+            .child(row(
                 "thumbs-in-details",
                 "Thumbnails in Details too",
                 self.settings.thumbs_in_details,
@@ -2165,6 +2191,9 @@ impl Explorer {
     }
 
     fn preview_shown(&self) -> bool {
+        if self.picker.is_some() && !self.settings.picker_preview {
+            return false;
+        }
         match self.settings.preview {
             PreviewMode::Always => true,
             PreviewMode::OnSelection => {
@@ -3679,7 +3708,16 @@ impl Render for Explorer {
         // under it: opening the preview never squeezes or rewraps them.
         let lay_out_in = if sideways { beside + preview_room } else { beside };
         let item = cell(self.view).width;
+        let per_line_before = self.per_line;
         self.per_line = ((lay_out_in / item).floor() as usize).max(1);
+        // The grid rewrapped (the preview opened or closed, the window changed): the selected
+        // item is scrolled to the middle, so it's never lost from sight.
+        if self.per_line != per_line_before
+            && !self.view.is_details()
+            && let Some(row) = self.cursor.and_then(|at| self.row_of(at))
+        {
+            self.scroll.scroll_to_item(row / self.per_line, ScrollStrategy::Center);
+        }
         // Squeezed, the items share out the whole width; otherwise they keep theirs.
         self.cell_width = if sideways {
             item

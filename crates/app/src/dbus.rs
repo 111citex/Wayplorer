@@ -28,6 +28,43 @@ pub enum Request {
     Properties(Vec<PathBuf>),
 }
 
+/// Shows `path` in a Wayplorer window (selected, if it's a file): in the one open, as a new
+/// tab there, when a Wayplorer is running, else in a Wayplorer started for it. For the file
+/// picker, which runs apart from the explorer.
+pub fn show_in_explorer(path: &Path) -> std::io::Result<()> {
+    let running = zbus::blocking::Connection::session().ok().and_then(|bus| {
+        let reply = bus
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(OWN_NAME,),
+            )
+            .ok()?;
+        let owned: bool = reply.body().deserialize().ok()?;
+        owned.then_some(bus)
+    });
+    if let Some(bus) = running {
+        let uri = format!("file://{}", path.display());
+        let method = if path.is_dir() { "ShowFolders" } else { "ShowItems" };
+        bus.call_method(
+            Some(OWN_NAME),
+            "/org/freedesktop/FileManager1",
+            Some("org.freedesktop.FileManager1"),
+            method,
+            &(vec![uri], ""),
+        )
+        .map_err(std::io::Error::other)?;
+        return Ok(());
+    }
+    std::process::Command::new(std::env::current_exe()?)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
 /// The token the launcher gave this run for bringing a window forward, if any.
 pub fn activation_token() -> String {
     std::env::var("XDG_ACTIVATION_TOKEN")
@@ -135,6 +172,9 @@ pub fn start(requests: mpsc::Sender<Request>) -> Result<Service, ()> {
     let own = zbus::blocking::connection::Builder::session()
         .and_then(|builder| builder.name(OWN_NAME))
         .and_then(|builder| builder.serve_at(OWN_PATH, Own(requests.clone())))
+        // FileManager1 on Wayplorer's own name too, so the picker reaches a running Wayplorer
+        // even when another file manager holds the shared name.
+        .and_then(|builder| builder.serve_at("/org/freedesktop/FileManager1", FileManager(requests.clone())))
         .and_then(|builder| builder.build());
     let own = match own {
         Ok(own) => own,

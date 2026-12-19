@@ -15,57 +15,190 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Extensions (lowercase, as in `tar.gz` or `png`) to MIME types.
-fn globs() -> &'static HashMap<String, String> {
-    static GLOBS: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// What shared-mime-info says of names: extensions (lowercase, as in `tar.gz`), the ones that
+/// care about case (`C` is C++, `c` is C), whole names (`Makefile`), and other globs (`*.tar.*`,
+/// `*~`), heaviest first; aliases, to their real names; and which types are kinds of others.
+struct Globs {
+    extensions: HashMap<String, String>,
+    exact_case: HashMap<String, String>,
+    names: HashMap<String, String>,
+    others: Vec<(String, String)>,
+    aliases: HashMap<String, String>,
+    parents: HashMap<String, Vec<String>>,
+}
+
+fn globs() -> &'static Globs {
+    static GLOBS: OnceLock<Globs> = OnceLock::new();
     GLOBS.get_or_init(|| {
-        let mut globs = HashMap::new();
+        let mut globs = Globs {
+            extensions: HashMap::new(),
+            exact_case: HashMap::new(),
+            names: HashMap::new(),
+            others: Vec::new(),
+            aliases: HashMap::new(),
+            parents: HashMap::new(),
+        };
         // Earlier folders matter more, so they're read last and win.
         for dir in data_dirs().iter().rev() {
-            let Ok(text) = std::fs::read_to_string(dir.join("mime/globs2")) else {
-                continue;
+            let mime = dir.join("mime");
+            // globs2 (weight:type:glob[:flags]), heaviest first; the old globs (type:glob) where
+            // there's no globs2.
+            let lines: Vec<(String, String, bool)> = match std::fs::read_to_string(mime.join("globs2")) {
+                Ok(text) => text
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .filter_map(|line| {
+                        let mut parts = line.split(':');
+                        let (_weight, kind, glob) = (parts.next()?, parts.next()?, parts.next()?);
+                        let flags = parts.next().unwrap_or("");
+                        Some((kind.to_string(), glob.to_string(), flags.split(',').any(|flag| flag == "cs")))
+                    })
+                    .collect(),
+                Err(_) => std::fs::read_to_string(mime.join("globs"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .filter_map(|line| {
+                        let (kind, glob) = line.split_once(':')?;
+                        Some((kind.to_string(), glob.to_string(), false))
+                    })
+                    .collect(),
             };
-            // The file is sorted by weight, heaviest first, so the first line for an
-            // extension is the one that counts in it.
-            let mut here: HashMap<String, String> = HashMap::new();
-            for line in text.lines().filter(|line| !line.starts_with('#')) {
-                let mut parts = line.splitn(3, ':');
-                let (_, kind, pattern) = (parts.next(), parts.next(), parts.next());
-                if let (Some(kind), Some(pattern)) = (kind, pattern)
-                    && let Some(extension) = pattern.strip_prefix("*.")
-                    && !extension.contains(['*', '?', '['])
-                {
-                    here.entry(extension.to_lowercase())
-                        .or_insert_with(|| kind.to_string());
+            // The first line for a glob is the one that counts in a folder.
+            let mut extensions = HashMap::new();
+            let mut exact_case = HashMap::new();
+            let mut names = HashMap::new();
+            for (kind, glob, case_sensitive) in lines {
+                let simple = |text: &str| !text.contains(['*', '?', '[']);
+                match glob.strip_prefix("*.") {
+                    Some(extension) if simple(extension) && case_sensitive => {
+                        exact_case.entry(extension.to_string()).or_insert(kind);
+                    }
+                    Some(extension) if simple(extension) => {
+                        extensions.entry(extension.to_lowercase()).or_insert(kind);
+                    }
+                    _ if simple(&glob) => {
+                        names.entry(glob.to_lowercase()).or_insert(kind);
+                    }
+                    _ => globs.others.push((glob, kind)),
                 }
             }
-            globs.extend(here);
+            globs.extensions.extend(extensions);
+            globs.exact_case.extend(exact_case);
+            globs.names.extend(names);
+            for line in std::fs::read_to_string(mime.join("aliases")).unwrap_or_default().lines() {
+                if let Some((alias, real)) = line.split_once(' ') {
+                    globs.aliases.insert(alias.to_string(), real.trim().to_string());
+                }
+            }
+            for line in std::fs::read_to_string(mime.join("subclasses")).unwrap_or_default().lines() {
+                if let Some((kind, parent)) = line.split_once(' ') {
+                    let parents = globs.parents.entry(kind.to_string()).or_default();
+                    if !parents.iter().any(|known| known == parent.trim()) {
+                        parents.push(parent.trim().to_string());
+                    }
+                }
+            }
         }
         globs
     })
 }
 
-/// The MIME type of a file called `name`, by its extension (the longest that's known).
+/// A type's real name, if `kind` is another name for it.
+fn real_name(kind: &str) -> &str {
+    globs().aliases.get(kind).map_or(kind, String::as_str)
+}
+
+/// Whether type `kind` is `wanted`, another name for it, or a kind of it: through
+/// shared-mime-info's subclasses, with every `text/*` a kind of `text/plain` and everything a
+/// kind of `application/octet-stream`, as the spec says.
+pub fn is_a(kind: &str, wanted: &str) -> bool {
+    let (kind, wanted) = (real_name(kind), real_name(wanted));
+    if kind.eq_ignore_ascii_case(wanted) || wanted == "application/octet-stream" {
+        return true;
+    }
+    if wanted == "text/plain" && kind.starts_with("text/") {
+        return true;
+    }
+    let mut seen = vec![kind.to_string()];
+    let mut at = 0;
+    while at < seen.len() {
+        for parent in globs().parents.get(&seen[at]).into_iter().flatten() {
+            let parent = real_name(parent);
+            if parent.eq_ignore_ascii_case(wanted) {
+                return true;
+            }
+            if !seen.iter().any(|known| known == parent) {
+                seen.push(parent.to_string());
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The MIME type of a file called `name`: by its whole name (`Makefile`), then its
+/// extension (the longest that's known, case-sensitive ones first), then other globs.
 pub fn mime_of(name: &str) -> Option<&'static str> {
-    let name = name.to_lowercase();
     let globs = globs();
-    let mut rest = name.as_str();
+    let lower = name.to_lowercase();
+    if let Some(kind) = globs.names.get(&lower) {
+        return Some(kind.as_str());
+    }
+    let mut rest = name;
     while let Some((_, extension)) = rest.split_once('.') {
-        if let Some(kind) = globs.get(extension) {
+        if let Some(kind) = globs.exact_case.get(extension) {
+            return Some(kind.as_str());
+        }
+        if let Some(kind) = globs.extensions.get(&extension.to_lowercase()) {
             return Some(kind.as_str());
         }
         rest = extension;
     }
-    None
+    globs
+        .others
+        .iter()
+        .find(|(glob, _)| glob_matches(glob, name))
+        .map(|(_, kind)| kind.as_str())
 }
 
-/// Whether `name` matches a glob such as `*.png` or `photo-??.jpg`, ignoring case.
+/// Whether `name` matches a glob such as `*.png`, `photo-??.jpg` or `*.[pP][nN][gG]` (as
+/// browsers and GTK send them: bracket classes, with ranges and `!` or `^`), ignoring case.
 pub fn glob_matches(pattern: &str, name: &str) -> bool {
+    /// A bracket class at the start of `pattern` (just after its `[`): whether `c` is in it,
+    /// and how long the class is, its closing `]` included.
+    fn class(pattern: &[char], c: char) -> Option<(bool, usize)> {
+        let negated = matches!(pattern.first(), Some('!' | '^'));
+        let mut at = usize::from(negated);
+        let mut found = false;
+        let mut first = true;
+        while at < pattern.len() {
+            let here = pattern[at];
+            if here == ']' && !first {
+                return Some((found != negated, at + 1));
+            }
+            first = false;
+            if pattern.get(at + 1) == Some(&'-') && pattern.get(at + 2).is_some_and(|end| *end != ']') {
+                found |= (here..=pattern[at + 2]).contains(&c);
+                at += 3;
+            } else {
+                found |= here == c;
+                at += 1;
+            }
+        }
+        // No closing bracket: not a class.
+        None
+    }
     fn go(pattern: &[char], name: &[char]) -> bool {
         match (pattern.first(), name.first()) {
             (None, None) => true,
             (Some('*'), _) => go(&pattern[1..], name) || (!name.is_empty() && go(pattern, &name[1..])),
             (Some('?'), Some(_)) => go(&pattern[1..], &name[1..]),
+            (Some('['), Some(&c)) => match class(&pattern[1..], c) {
+                Some((true, length)) => go(&pattern[1 + length..], &name[1..]),
+                Some((false, _)) => false,
+                None => c == '[' && go(&pattern[1..], &name[1..]),
+            },
             (Some(a), Some(b)) if a == b => go(&pattern[1..], &name[1..]),
             _ => false,
         }
@@ -80,9 +213,13 @@ pub fn mime_matches(pattern: &str, name: &str) -> bool {
     let Some(kind) = mime_of(name) else {
         return false;
     };
-    match pattern.strip_suffix("/*") {
-        Some(family) => kind.split('/').next() == Some(family),
-        None => kind.eq_ignore_ascii_case(pattern),
+    match pattern.trim().strip_suffix("/*") {
+        Some("*") | None if pattern.trim() == "*/*" || pattern.trim() == "*" => true,
+        Some(family) => {
+            kind.split('/').next().is_some_and(|own| own.eq_ignore_ascii_case(family))
+                || real_name(kind).split('/').next().is_some_and(|own| own.eq_ignore_ascii_case(family))
+        }
+        None => is_a(kind, pattern.trim()),
     }
 }
 
@@ -380,6 +517,30 @@ mod tests {
         for app in all_apps().into_iter().take(15) {
             println!("{}: {:?}", app.name, app.icon.as_deref().and_then(icon_path));
         }
+    }
+
+    #[test]
+    fn types_old_and_new() {
+        // Case matters where shared-mime-info says so.
+        assert_eq!(mime_of("main.c"), Some("text/x-csrc"));
+        assert_eq!(mime_of("Makefile"), Some("text/x-makefile"));
+        assert_eq!(mime_of("archive.tar.gz"), Some("application/x-compressed-tar"));
+        // Kinds of a type count as it; other names for it too.
+        assert!(mime_matches("text/plain", "script.py"));
+        assert!(mime_matches("application/x-pdf", "paper.pdf"));
+        assert!(mime_matches("*/*", "anything.xyz") || mime_of("anything.xyz").is_none());
+        assert!(!mime_matches("image/png", "notes.txt"));
+    }
+
+    #[test]
+    fn globs_as_browsers_send_them() {
+        assert!(glob_matches("*.[pP][nN][gG]", "Shot.PNG"));
+        assert!(glob_matches("*.[pP][nN][gG]", "shot.png"));
+        assert!(!glob_matches("*.[pP][nN][gG]", "shot.jpg"));
+        assert!(glob_matches("photo-[0-9][0-9].jpg", "photo-42.jpg"));
+        assert!(!glob_matches("photo-[!0-9]*", "photo-4"));
+        assert!(glob_matches("*.png", "a.png"));
+        assert!(glob_matches("[x", "[x"));
     }
 
     #[test]
