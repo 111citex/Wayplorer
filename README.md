@@ -246,7 +246,7 @@ expects beside it:
 
 ```sh
 git clone https://github.com/111citex/waykit.git
-git clone https://github.com/111citex/Wayplorer.git
+git clone https://github.com/waycollection/Wayplorer.git
 cd Wayplorer
 cargo build --release
 ./target/release/wayplorer
