@@ -114,8 +114,8 @@ fn extension_label(name: &OsStr) -> Option<String> {
         .then(|| extension.to_uppercase())
 }
 
-/// A file's icon, `size` pixels square. `page` is the page's color, and `selected` turns the
-/// glyph to `on_selected` so it reads on the selection.
+/// A file's icon, `size` pixels square. `page` is the page's color, the text's made faint, and
+/// `selected` is the glyph's color on the selection, so it reads there.
 pub fn file_icon(
     name: &OsStr,
     size: f32,
@@ -123,7 +123,16 @@ pub fn file_icon(
     selected: Option<Rgba>,
 ) -> AnyElement {
     let kind = FileKind::of(name);
-    let color = selected.unwrap_or_else(|| kind.color());
+    let color = selected.unwrap_or_else(|| {
+        let mut color = kind.color();
+        // Dark text means a light theme, where these colors are too bright.
+        if page.red + page.green + page.blue < 1.5 {
+            color.red *= 0.55;
+            color.green *= 0.55;
+            color.blue *= 0.55;
+        }
+        color
+    });
     let labelled = size >= 44.;
     div()
         .relative()

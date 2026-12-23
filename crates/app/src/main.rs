@@ -89,8 +89,8 @@ fn main() {
             QuitMode::LastWindowClosed
         })
         .run(move |cx: &mut App| {
-            // The Black theme, and the system's SF Pro for every text, menus included.
-            Theme::black().apply(cx);
+            // The Black theme unless the user chose another for all apps, and the system's SF Pro for every text, menus included.
+            Theme::follow_settings(Theme::black(), cx);
             cx.text_system()
                 .set_default_family(Some(fonts::TEXT.into()));
             for request in first {
@@ -212,7 +212,7 @@ fn run_portal() {
     application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            Theme::black().apply(cx);
+            Theme::follow_settings(Theme::black(), cx);
             cx.text_system()
                 .set_default_family(Some(fonts::TEXT.into()));
             cx.spawn(async move |cx| {

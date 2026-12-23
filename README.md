@@ -237,6 +237,18 @@ The cog, top right:
 
 Settings are kept in `~/.config/wayplorer/settings.toml`.
 
+### Colors
+
+Wayplorer is black. To change that, make `~/.config/waykit/theme.toml`:
+
+```toml
+theme = "gtk"        # or "qt", "black", "gray", "white"
+accent = "#5fe3d6"   # optional
+```
+
+Wayemail, Wayplorer, Wayview and Waydrop all use it, and open windows change with it. What else can
+be in it is in [waykit's README](https://github.com/waycollection/waykit#colors).
+
 ---
 
 ## Building from source

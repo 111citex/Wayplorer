@@ -280,7 +280,7 @@ impl Render for Properties {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         waykit::theme_window(window, cx);
         let theme = cx.theme();
-        let (secondary, accent, separator) = (theme.secondary_label, theme.accent, theme.separator);
+        let (secondary, accent, separator) = (theme.secondary_label, theme.readable(theme.accent), theme.separator);
         let mut page = theme.label;
         page.alpha = 0.2;
         let row = |name: &'static str, value: String| {

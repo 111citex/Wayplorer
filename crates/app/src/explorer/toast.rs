@@ -71,9 +71,9 @@ impl Explorer {
                 .size(px(16.))
                 .flex_none()
                 .text_color(match kind {
-                    Kind::Problem => waykit::rgb(ORANGE),
+                    Kind::Problem => theme.readable(waykit::rgb(ORANGE)),
                     Kind::Info => theme.secondary_label,
-                    _ => theme.accent,
+                    _ => theme.readable(theme.accent),
                 })
                 .into_any_element(),
         };

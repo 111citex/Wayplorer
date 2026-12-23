@@ -1961,7 +1961,7 @@ impl Explorer {
         let (active, hover, accent, secondary) = (
             theme.control_active,
             theme.control_hover,
-            theme.accent,
+            theme.readable(theme.accent),
             theme.secondary_label,
         );
         // One hover and click target for everything about a place, its space bar included.
@@ -2573,7 +2573,7 @@ impl Explorer {
                             .data(icons::FOLDER)
                             .flex_none()
                             .size(px(15.))
-                            .text_color(theme.accent)
+                            .text_color(theme.readable(theme.accent))
                             .into_any_element()
                     } else {
                         file_icon(std::ffi::OsStr::new(short.as_ref()), 16., page, None)
@@ -2805,7 +2805,11 @@ impl Explorer {
         let width = self.preview_width();
         let only_content = self.content_only();
         let stage = width - 32.;
-        let (secondary, raised, accent) = (theme.secondary_label, theme.raised, theme.accent);
+        let (secondary, raised, accent) = (
+            theme.secondary_label,
+            theme.raised,
+            theme.readable(theme.accent),
+        );
         let mut page = theme.label;
         page.alpha = 0.2;
         let detail = |name: &'static str, value: String| {
@@ -3126,6 +3130,7 @@ impl Explorer {
     fn details(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (accent, on_accent, hover) = (theme.accent, theme.on_accent, theme.control_hover);
+        let folder_color = theme.readable(theme.accent);
         let (secondary_color, label_color) = (theme.secondary_label, theme.label);
         let widths = self.settings.columns;
         let (row_height, icon_size, text_size) = row_size(self.view);
@@ -3155,7 +3160,7 @@ impl Explorer {
                         let (label, secondary, icon) = if selected {
                             (on_accent, on_accent, on_accent)
                         } else if folder {
-                            (label_color, secondary_color, accent)
+                            (label_color, secondary_color, folder_color)
                         } else {
                             (label_color, secondary_color, secondary_color)
                         };
@@ -3293,6 +3298,7 @@ impl Explorer {
     fn icons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (accent, on_accent, hover) = (theme.accent, theme.on_accent, theme.control_hover);
+        let folder_color = theme.readable(theme.accent);
         let (secondary_color, label_color) = (theme.secondary_label, theme.label);
         let per_line = self.per_line.max(1);
         let lines = self.rows.len().div_ceil(per_line);
@@ -3345,7 +3351,7 @@ impl Explorer {
                                 let (label, icon) = if selected {
                                     (on_accent, on_accent)
                                 } else if folder {
-                                    (label_color, accent)
+                                    (label_color, folder_color)
                                 } else {
                                     (label_color, secondary_color)
                                 };

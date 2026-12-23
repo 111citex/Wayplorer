@@ -437,6 +437,7 @@ impl Explorer {
             theme.control_hover,
             theme.secondary_label,
         );
+        let folder_color = theme.readable(theme.accent);
         let mut page = theme.label;
         page.alpha = 0.2;
         let count = self.search.results.len();
@@ -574,7 +575,7 @@ impl Explorer {
                                                 .data(icons::FOLDER)
                                                 .flex_none()
                                                 .size(px(18.))
-                                                .text_color(if selected { on_accent } else { accent })
+                                                .text_color(if selected { on_accent } else { folder_color })
                                                 .into_any_element()
                                         } else {
                                             file_icon(
