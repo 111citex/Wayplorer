@@ -1,6 +1,6 @@
 # Wayplorer
 
-A fast file explorer and file picker for Wayland, built with [waykit](https://github.com/111citex/waykit),
+A fast file explorer and file picker for Wayland, built with [waykit](https://github.com/waycollection/waykit),
 in Rust. It looks and feels like a Mac, works like Windows Explorer, and replaces Nautilus or
 Thunar as both your file manager and the file picker every app opens (through the desktop
 portal), on Hyprland and other Wayland desktops.
@@ -245,7 +245,7 @@ You need Rust (stable), `clang` and `mold`. Wayplorer builds against waykit, whi
 expects beside it:
 
 ```sh
-git clone https://github.com/111citex/waykit.git
+git clone https://github.com/waycollection/waykit.git
 git clone https://github.com/waycollection/Wayplorer.git
 cd Wayplorer
 cargo build --release
@@ -286,6 +286,6 @@ Libraries, picked for speed and for being Rust:
 ## Licenses
 
 Wayplorer is under the [Mozilla Public License 2.0](LICENSE), as is
-[waykit](https://github.com/111citex/waykit), the UI toolkit it's built with. waykit's engine,
+[waykit](https://github.com/waycollection/waykit), the UI toolkit it's built with. waykit's engine,
 a modified [gpui-ce](https://github.com/gpui-ce/gpui-ce), is under the Apache License 2.0. See
 [NOTICE](NOTICE).

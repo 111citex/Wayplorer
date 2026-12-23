@@ -41,7 +41,7 @@ conflicts=("${_pkgname}")
 options=('!lto')
 source=(
   "Wayplorer::git+https://github.com/waycollection/Wayplorer.git"
-  "waykit::git+https://github.com/111citex/waykit.git"
+  "waykit::git+https://github.com/waycollection/waykit.git"
 )
 sha256sums=('SKIP' 'SKIP')
 
